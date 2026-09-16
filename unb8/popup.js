@@ -17,8 +17,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const usagePaid = document.getElementById('usagePaid');
   const usageEmpty = document.getElementById('usageEmpty');
   const freeTokensEl = document.getElementById('freeTokens');
-  const paidCostEl = document.getElementById('paidCost');
   const paidTokensEl = document.getElementById('paidTokens');
+  const pricingLink = document.getElementById('pricingLink');
 
   const USAGE_KEY = 'unbait_usage_v1';
   const CONSENT_KEY = 'universalConsent';
@@ -40,19 +40,20 @@ document.addEventListener('DOMContentLoaded', () => {
     return (Number.isInteger(m) ? m : m.toFixed(1)) + units[idx].s;
   }
 
-  // Two independent lines: free-model tokens (which cost nothing) and paid-model spend.
-  // `cost` is an ESTIMATE (tokens × the model's catalogue price, summed in background.js) —
-  // OpenRouter's inline usage.cost proved unreliable (often 0), so it's shown with a ~.
+  // Two independent lines: free-model tokens (which cost nothing) and paid-model tokens.
+  // No dollar figure: estimating it (v1.2.5–1.2.8, first from OpenRouter's inline cost,
+  // then tokens × catalogue price) proved unreliable and showed "$0.0000" for real paid
+  // usage. Instead the paid line links to the model's OpenRouter price and its tooltip
+  // gives the prompt/completion split — everything the user needs to do the maths.
   // Pre-split installs only stored `total`, so fall back to showing it as free (background.js
   // migrates it into freeTotal on the next call).
   function renderCounter(usage) {
     usage = usage || {};
     const freeTotal = (usage.freeTotal != null) ? usage.freeTotal : (usage.total || 0);
     const paidTotal = usage.paidTotal || 0;
-    const cost = usage.cost || 0;
 
     const hasFree = freeTotal > 0;
-    const hasPaid = paidTotal > 0 || cost > 0;
+    const hasPaid = paidTotal > 0;
 
     usageFree.style.display = hasFree ? 'block' : 'none';
     usagePaid.style.display = hasPaid ? 'block' : 'none';
@@ -60,9 +61,26 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (hasFree) freeTokensEl.textContent = formatTokens(freeTotal);
     if (hasPaid) {
-      paidCostEl.textContent = '~$' + (cost < 0.01 ? cost.toFixed(4) : cost.toFixed(2));
-      paidTokensEl.textContent = paidTotal > 0 ? `(${formatTokens(paidTotal)} tokens)` : '';
+      paidTokensEl.textContent = formatTokens(paidTotal);
+      // The split is only tracked since 1.2.9; older paid usage is in paidTotal alone.
+      const pIn = usage.paidPrompt || 0;
+      const pOut = usage.paidCompletion || 0;
+      const untracked = paidTotal - pIn - pOut;
+      let tip = (pIn + pOut > 0)
+        ? `${formatTokens(pIn)} prompt + ${formatTokens(pOut)} completion tokens on paid models`
+        : 'Tokens spent on paid models';
+      if (pIn + pOut > 0 && untracked > 0) tip += ` (plus ${formatTokens(untracked)} from before the split was tracked)`;
+      usagePaid.title = tip + " — multiply by the model's price per token (pricing link). Exact spend: openrouter.ai/activity.";
     }
+  }
+
+  // The "pricing" link opens the selected model's OpenRouter page for a paid model (the
+  // price per million tokens is in its header). With Auto or a free model selected the
+  // paid tokens are historical, so it opens the model catalogue instead. The URL comes
+  // from models.js (shared with onboarding), which knows the alias models that have no
+  // page of their own.
+  function updatePricingLink(model) {
+    pricingLink.href = window.unb8PricingUrl(model);
   }
 
   chrome.storage.local.get(USAGE_KEY, (r) => renderCounter(r[USAGE_KEY]));
@@ -82,6 +100,7 @@ document.addEventListener('DOMContentLoaded', () => {
       chrome.storage.local.set({ selectedModel: 'auto' });
       showStatus('Your previously selected model is no longer available — switched to Auto.', 'success');
     }
+    updatePricingLink(modelSelect.value);
     enabledToggle.checked = result.extensionEnabled !== false; // default: on
     rewriteToggle.checked = result.rewriteArticles === true;   // default: off
     lazyToggle.checked = result.lazyLoad !== false;            // default: on
@@ -117,6 +136,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   modelSelect.addEventListener('change', () => {
+    updatePricingLink(modelSelect.value);
     chrome.storage.local.set({ selectedModel: modelSelect.value }, () => {
       showStatus('Model saved.', 'success');
     });

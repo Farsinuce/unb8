@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "unb8",
-  "version": "1.2.8",
+  "version": "1.2.9",
   "minimum_chrome_version": "121",
-  "description": "Replaces clickbait headlines with factual ones using AI.",
+  "description": "Replaces clickbait headlines on dr.dk with factual ones using AI. Also works on bt.dk and ekstrabladet.dk.",
   "permissions": [
     "storage",
     "offscreen",
@@ -11,9 +11,9 @@
     "scripting"
   ],
   "host_permissions": [
-    "https://*.ekstrabladet.dk/*",
+    "https://*.dr.dk/*",
     "https://*.bt.dk/*",
-    "https://*.dr.dk/*"
+    "https://*.ekstrabladet.dk/*"
   ],
   "background": {
     "service_worker": "background.js",
@@ -32,9 +32,9 @@
   "content_scripts": [
     {
       "matches": [
-        "https://*.ekstrabladet.dk/*",
+        "https://*.dr.dk/*",
         "https://*.bt.dk/*",
-        "https://*.dr.dk/*"
+        "https://*.ekstrabladet.dk/*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"

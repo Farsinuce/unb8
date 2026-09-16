@@ -16,14 +16,6 @@ const FREE_MODEL_CHAIN = [
 const FREE_MODELS_CACHE_KEY = 'unbait_free_models_v1';
 const FREE_MODELS_TTL_MS = 24 * 60 * 60 * 1000; // 1 day
 
-// Per-model price map (USD per token), cached from the same daily /models fetch as the
-// free chain. Used to ESTIMATE paid-model spend: OpenRouter's inline usage.cost is
-// unreliable for some paid providers (it frequently comes back 0, so 270k paid tokens
-// could read as "$0.0000"), so we compute cost from token counts × catalogue price
-// instead. Not prefixed unbait_cache_/rewrite_, so pruneCache leaves it alone.
-const MODEL_PRICING_CACHE_KEY = 'unbait_model_pricing_v1';
-const MODEL_PRICING_TTL_MS = 24 * 60 * 60 * 1000; // 1 day
-
 const CACHE_PREFIX_TITLE = 'unbait_cache_v2_';
 const CACHE_PREFIX_REWRITE = 'unbait_rewrite_v1_';
 const CACHE_TTL_MS = 2 * 24 * 60 * 60 * 1000; // 2 days
@@ -81,10 +73,13 @@ chrome.runtime.onInstalled.addListener((details) => {
   chrome.storage.local.get(USAGE_KEY, (r) => {
     if (!r[USAGE_KEY]) {
       chrome.storage.local.set({
-        [USAGE_KEY]: { total: 0, prompt: 0, completion: 0, calls: 0, cost: 0, freeTotal: 0, paidTotal: 0, since: Date.now() }
+        [USAGE_KEY]: { total: 0, prompt: 0, completion: 0, calls: 0, freeTotal: 0, paidTotal: 0, paidPrompt: 0, paidCompletion: 0, since: Date.now() }
       });
     }
   });
+  // v1.2.7–1.2.8 cached a per-model price map for a paid-cost ESTIMATE the popup no
+  // longer shows (dropped in 1.2.9 — see addUsage). Remove the stale key.
+  chrome.storage.local.remove('unbait_model_pricing_v1');
   // One-time migration: v1.2.6 shipped the "newest Gemini Flash" picker option with
   // OpenRouter's catalogue alias id ('~'-prefixed), which 404s at the completions
   // endpoint. v1.2.7 fixed the option value but not already-saved settings — every
@@ -120,22 +115,21 @@ chrome.storage.onChanged.addListener((changes, area) => {
 // (mirrors the creatingOffscreen pattern) — otherwise interleaved async writes lose
 // updates. Every field is null-guarded so a missing usage can't NaN-poison the total.
 let usageWriteChain = Promise.resolve();
-function recordUsage(usage, isFree, model) {
+function recordUsage(usage, isFree) {
   if (!usage) return usageWriteChain;
-  // Look up the model price up front (async, but cached) so a first-time pricing fetch
-  // runs concurrently with any queued writes instead of stalling the chain.
-  const pricePromise = isFree ? Promise.resolve(null) : getModelPricing(model);
   usageWriteChain = usageWriteChain
-    .then(async () => addUsage(usage, isFree, await pricePromise))
+    .then(() => addUsage(usage, isFree))
     .catch((e) => { console.warn('unb8: usage record failed', e); });
   return usageWriteChain;
 }
 // `isFree` splits the token total into free- vs paid-model buckets so the popup can show
-// them separately. `price` is the paid model's {prompt, completion} USD-per-token rate
-// (null for free models / a lookup miss). Paid cost is ESTIMATED from tokens × price
-// because OpenRouter's inline usage.cost is unreliable (often 0); the popup shows it with
-// a leading ~ to mark it an estimate.
-async function addUsage(usage, isFree, price) {
+// them separately; the paid bucket is further split into prompt vs completion tokens
+// (priced differently) so the user can multiply by the model's OpenRouter price
+// themselves. No cost is computed here any more: v1.2.5–1.2.8 tried — first OpenRouter's
+// inline usage.cost (0 on BYOK/free routes), then tokens × a cached catalogue price with
+// a one-time backfill that only ran on the NEXT paid call — and both left real paid
+// usage reading "$0.0000". Token counts are the one thing every 200 reports reliably.
+async function addUsage(usage, isFree) {
   const cur = (await chrome.storage.local.get(USAGE_KEY))[USAGE_KEY] || {};
   const promptTok = usage.prompt_tokens || 0;
   const completionTok = usage.completion_tokens || 0;
@@ -147,42 +141,20 @@ async function addUsage(usage, isFree, price) {
   if (curFree == null && curPaid == null) { curFree = cur.total || 0; curPaid = 0; }
   else { curFree = curFree || 0; curPaid = curPaid || 0; }
 
-  // This call's paid cost, estimated from tokens × catalogue price. Free calls are $0.
-  // If the pricing lookup failed, fall back to OpenRouter's inline cost (better than 0).
-  let addCost = 0;
-  if (!isFree) {
-    if (price) addCost = promptTok * price.prompt + completionTok * price.completion;
-    else if (typeof usage.cost === 'number') addCost = usage.cost;
-  }
-
-  // One-time backfill: installs from before token-based estimation counted paid tokens
-  // but ~zero cost (they trusted OpenRouter's unreliable inline usage.cost). Estimate that
-  // history now from the paid tokens already counted × this model's price, split by the
-  // prompt:completion ratio observed overall. Only REPLACE the stored cost when it's the
-  // ~zero the old bug produced — if an install somehow already has a real accumulated cost,
-  // keep it. Best-effort, shown with ~; runs once.
-  let baseCost = cur.cost || 0;
-  let costBackfilled = cur.costBackfilled || false;
-  if (!isFree && price && !costBackfilled) {
-    if (curPaid > 0 && baseCost < 0.005) {
-      const totalSeen = (cur.total || 0) || (curFree + curPaid) || 1;
-      const pFrac = (cur.prompt || 0) / totalSeen;
-      const cFrac = (cur.completion || 0) / totalSeen;
-      baseCost = curPaid * (pFrac * price.prompt + cFrac * price.completion);
-    }
-    costBackfilled = true;
-  }
-
+  // The object is rewritten whole, so the old `cost` / `costBackfilled` fields fall away
+  // on the first call after the update.
   await chrome.storage.local.set({
     [USAGE_KEY]: {
       total: (cur.total || 0) + totalTok,
       prompt: (cur.prompt || 0) + promptTok,
       completion: (cur.completion || 0) + completionTok,
       calls: (cur.calls || 0) + 1,
-      cost: baseCost + addCost,
-      costBackfilled: costBackfilled,
       freeTotal: curFree + (isFree ? totalTok : 0),
       paidTotal: curPaid + (isFree ? 0 : totalTok),
+      // Prompt/completion split of the paid bucket, tracked since 1.2.9. Paid usage from
+      // before that only exists in paidTotal, so these two can sum to less than it.
+      paidPrompt: (cur.paidPrompt || 0) + (isFree ? 0 : promptTok),
+      paidCompletion: (cur.paidCompletion || 0) + (isFree ? 0 : completionTok),
       since: cur.since || Date.now()
     }
   });
@@ -576,8 +548,6 @@ async function getFreeModelChain() {
 async function refreshFreeModelChain() {
   try {
     const catalogue = await fetchModelCatalogue();
-    // Fill the price cache from the same fetch so paid-cost estimation stays warm.
-    await setCached(MODEL_PRICING_CACHE_KEY, { ts: Date.now(), prices: buildPricingMap(catalogue) });
     const live = filterFreeModels(catalogue);                     // [{ id, context_length }, ...]
     const liveIds = new Set(live.map(m => m.id));
     const curated = FREE_MODEL_CHAIN.filter(id => liveIds.has(id));
@@ -620,52 +590,6 @@ function filterFreeModels(list) {
     if (out && !out.some(x => String(x).includes('text'))) return false;
     return true;
   });
-}
-
-// Build a { modelId: { prompt, completion } } USD-per-token map from the catalogue, for
-// estimating paid spend. Pricing fields arrive as strings; keep only finite numbers.
-function buildPricingMap(list) {
-  const prices = {};
-  for (const m of list) {
-    if (typeof m.id !== 'string' || !m.pricing) continue;
-    const prompt = Number(m.pricing.prompt);
-    const completion = Number(m.pricing.completion);
-    if (Number.isFinite(prompt) && Number.isFinite(completion)) {
-      prices[m.id] = { prompt, completion };
-    }
-  }
-  return prices;
-}
-
-// Look up one model's price for paid-cost estimation. Served from the daily cache (filled
-// alongside the free chain in refreshFreeModelChain), so the common path never fetches;
-// only a cold-cache miss (e.g. first run right after this update) triggers a live fetch.
-let pricingPromise = null;
-async function getModelPricing(modelId) {
-  if (!modelId) return null;
-  try {
-    const cached = (await chrome.storage.local.get(MODEL_PRICING_CACHE_KEY))[MODEL_PRICING_CACHE_KEY];
-    if (cached && cached.ts && (Date.now() - cached.ts) < MODEL_PRICING_TTL_MS && cached.prices) {
-      // '~' fallback: OpenRouter lists auto-alias models (e.g. gemini-flash-latest)
-      // under a '~'-prefixed catalogue id, while the completions endpoint takes the
-      // bare id — without this, paid spend on such a model would show as ~$0.
-      return cached.prices[modelId] || cached.prices['~' + modelId] || null;
-    }
-  } catch (e) { /* fall through to a live refresh */ }
-  if (!pricingPromise) {
-    pricingPromise = (async () => {
-      try {
-        const prices = buildPricingMap(await fetchModelCatalogue());
-        await setCached(MODEL_PRICING_CACHE_KEY, { ts: Date.now(), prices });
-        return prices;
-      } catch (e) {
-        console.warn('unb8: model-pricing fetch failed —', e.message);
-        return null;
-      }
-    })().finally(() => { pricingPromise = null; });
-  }
-  const prices = await pricingPromise;
-  return (prices && (prices[modelId] || prices['~' + modelId])) || null;
 }
 
 // Try the selected model first (or the whole free chain when set to 'auto'),
@@ -725,8 +649,7 @@ async function tryModel(apiKey, model, prompt, maxTokens, reasoning) {
       reasoning: reasoning,
       // Route to the highest-throughput provider available for this model (speed).
       provider: { sort: 'throughput' },
-      // Return token counts (and normalized cost) in the response so we can feed the
-      // lifetime usage counter. Free (:free) models report 0 cost.
+      // Return token counts in the response so we can feed the lifetime usage counter.
       usage: { include: true }
     };
 
@@ -754,13 +677,11 @@ async function tryModel(apiKey, model, prompt, maxTokens, reasoning) {
     }
     // Any 200 that actually ran a model burned tokens — count it, even if we go on to
     // reject the completion (empty / truncated) and fall back. Cache hits never reach
-    // tryModel, so they can't inflate the counter. Fire-and-forget: the usage write (and,
-    // on a cold pricing cache, its /models fetch) must NOT gate the headline response —
-    // recordUsage serializes the write internally and swallows its own errors.
+    // tryModel, so they can't inflate the counter. Fire-and-forget: the usage write must
+    // NOT gate the headline response — recordUsage serializes the write internally and
+    // swallows its own errors.
     if (data.usage) {
-      // Prefer the response's resolved concrete model id for the pricing lookup —
-      // for alias requests (gemini-flash-latest) the routed slug carries the real price.
-      recordUsage(data.usage, model.endsWith(':free'), data.model || model);
+      recordUsage(data.usage, model.endsWith(':free'));
     }
     const choice = data.choices?.[0];
     const content = choice?.message?.content;

@@ -28,16 +28,15 @@ function parseHtml(htmlString) {
     elements.forEach(el => el.remove());
   });
 
-  // Try to find specific article bodies for better quality
-  // Ekstra Bladet often uses .article-bodytext or similar
-  // BT often uses .article-content
-  // DR often uses .hydra-article-body
+  // Try to find specific article bodies for better quality: dr.dk (the primary
+  // site) first, then the secondary sites, then generic fallbacks. Only the first
+  // selector present on the page is used, so the order is a priority, not a cascade.
   const specificSelectors = [
-    '.article-bodytext',
-    '.article-content',
-    '[itemprop="articleBody"]',
-    '.hydra-article-body',
-    '.dre-article-body',
+    '.hydra-article-body',      // dr.dk
+    '.dre-article-body',        // dr.dk (older layout)
+    '.article-bodytext',        // ekstrabladet.dk
+    '[itemprop="articleBody"]', // bt.dk
+    '.article-content',         // bt.dk (legacy)
     'main',
     'article'
   ];

@@ -1,64 +1,12 @@
 // unb8 content script: finds teaser headlines (and article pages), asks the
 // background worker for de-clickbaited versions and swaps them into the DOM.
+//
+// dr.dk is the primary target: its config comes first, it gets every feature
+// (teasers, article pages, inline "Kort nyt") and new work is designed against it.
+// bt.dk and ekstrabladet.dk are supported secondarily through the same pipeline.
 
-// Configuration for different sites
+// Per-site selector configs — dr.dk first, then the secondary sites.
 const SITE_CONFIG = {
-  'ekstrabladet.dk': {
-    // Teaser: <div.dre-item__text> wraps <a.dre-item__title>, which holds three
-    // responsive variants (--lg/--md/--sm), each splitting the headline into
-    // per-line <p style="font-size:Xem/Xvw"> auto-fitted to the teaser width.
-    articleSelector: '.dre-item__text',
-    linkSelector: 'a.dre-item__title',
-    titleSelector: 'a.dre-item__title',
-    // The <a>'s own font-size is a tiny base (the big look comes from the per-line
-    // multipliers), so measure the rendered box and grow the replacement to fill it.
-    titleFit: 'fill',
-    // Real articles end in a numeric id (…/slug/11227016) or the legacy
-    // article<digits>.ece form. Also accept LIVE blogs under /eblive/ (the user wants
-    // those de-clickbaited too). Podcasts and off-site bold.dk links stay rejected.
-    isArticleUrl: (u) => {
-      if (!u.hostname.endsWith('ekstrabladet.dk')) return false;
-      if (u.pathname.startsWith('/eblive/')) return true;
-      const last = u.pathname.split('/').filter(Boolean).pop() || '';
-      return /^\d+$/.test(last) || /^article\d+\.ece$/i.test(last);
-    },
-    articlePage: {
-      headingSelector: 'h1.font-article-title',
-      headingTextSelector: null,
-      leadSelector: 'h2.font-article-subheader',
-      bodySelector: '.article-bodytext',
-      // Direct children only: .article-bodytext also holds caption/related <p>s.
-      paragraphSelector: ':scope > p'
-    }
-  },
-  'bt.dk': {
-    // Next.js CSS-module hashed classes change per build, so key on stable
-    // attributes. The teaser container holds both the headline and an empty
-    // absolutely-positioned overlay <a> whose aria-label is the clean title.
-    // Match ANY data-item-id (not just urn:bm:article:…): LIVE teasers use a short
-    // content id (e.g. "8kj0kqyv"). Non-teaser data-item-id nodes lack a headline/
-    // link and are skipped by the link/title guard in processArticles.
-    articleSelector: '[data-item-id]',
-    linkSelector: 'a[class*="TeaserLink_link"]',
-    titleSelector: '[data-article-headline="true"]',
-    titleFit: 'fill',
-    // The visible headline is split into fluid-line spans (plus an aria-hidden
-    // duplicate that doubles innerText, and sometimes a <s> strikethrough), so
-    // take the original title from the link's aria-label instead.
-    titleFromLinkAttr: 'aria-label',
-    isArticleUrl: (u) => {
-      if (!u.hostname.endsWith('bt.dk')) return false;
-      const seg = u.pathname.split('/').filter(Boolean);
-      return seg.length >= 2 && seg[seg.length - 1].includes('-');
-    },
-    articlePage: {
-      headingSelector: 'h1[itemprop="headline"]',
-      headingTextSelector: null,
-      leadSelector: '[itemprop="description"]',
-      bodySelector: '[itemprop="articleBody"]',
-      paragraphSelector: 'p[class*="ArticleBody_paragraphNode"]'
-    }
-  },
   'dr.dk': {
     // Four teaser systems (verified July 2026):
     //  .hydra-card                              — front page + category pages (/nyheder/udland)
@@ -96,14 +44,71 @@ const SITE_CONFIG = {
       bodySelector: '.hydra-latest-news-page-short-news-article__body',
       paragraphSelector: 'p.hydra-latest-news-page-short-news-article__paragraph'
     }
+  },
+  'bt.dk': {
+    // Next.js CSS-module hashed classes change per build, so key on stable
+    // attributes. The teaser container holds both the headline and an empty
+    // absolutely-positioned overlay <a> whose aria-label is the clean title.
+    // Match ANY data-item-id (not just urn:bm:article:…): LIVE teasers use a short
+    // content id (e.g. "8kj0kqyv"). Non-teaser data-item-id nodes lack a headline/
+    // link and are skipped by the link/title guard in processArticles.
+    articleSelector: '[data-item-id]',
+    linkSelector: 'a[class*="TeaserLink_link"]',
+    titleSelector: '[data-article-headline="true"]',
+    titleFit: 'fill',
+    // The visible headline is split into fluid-line spans (plus an aria-hidden
+    // duplicate that doubles innerText, and sometimes a <s> strikethrough), so
+    // take the original title from the link's aria-label instead.
+    titleFromLinkAttr: 'aria-label',
+    isArticleUrl: (u) => {
+      if (!u.hostname.endsWith('bt.dk')) return false;
+      const seg = u.pathname.split('/').filter(Boolean);
+      return seg.length >= 2 && seg[seg.length - 1].includes('-');
+    },
+    articlePage: {
+      headingSelector: 'h1[itemprop="headline"]',
+      headingTextSelector: null,
+      leadSelector: '[itemprop="description"]',
+      bodySelector: '[itemprop="articleBody"]',
+      paragraphSelector: 'p[class*="ArticleBody_paragraphNode"]'
+    }
+  },
+  'ekstrabladet.dk': {
+    // Teaser: <div.dre-item__text> wraps <a.dre-item__title>, which holds three
+    // responsive variants (--lg/--md/--sm), each splitting the headline into
+    // per-line <p style="font-size:Xem/Xvw"> auto-fitted to the teaser width.
+    articleSelector: '.dre-item__text',
+    linkSelector: 'a.dre-item__title',
+    titleSelector: 'a.dre-item__title',
+    // The <a>'s own font-size is a tiny base (the big look comes from the per-line
+    // multipliers), so measure the rendered box and grow the replacement to fill it.
+    titleFit: 'fill',
+    // Real articles end in a numeric id (…/slug/11227016) or the legacy
+    // article<digits>.ece form. Also accept LIVE blogs under /eblive/ (the user wants
+    // those de-clickbaited too). Podcasts and off-site bold.dk links stay rejected.
+    isArticleUrl: (u) => {
+      if (!u.hostname.endsWith('ekstrabladet.dk')) return false;
+      if (u.pathname.startsWith('/eblive/')) return true;
+      const last = u.pathname.split('/').filter(Boolean).pop() || '';
+      return /^\d+$/.test(last) || /^article\d+\.ece$/i.test(last);
+    },
+    articlePage: {
+      headingSelector: 'h1.font-article-title',
+      headingTextSelector: null,
+      leadSelector: 'h2.font-article-subheader',
+      bodySelector: '.article-bodytext',
+      // Direct children only: .article-bodytext also holds caption/related <p>s.
+      paragraphSelector: ':scope > p'
+    }
   }
 };
 
 function getSiteConfig() {
-  const hostname = window.location.hostname.replace('www.', '');
-  if (hostname.includes('ekstrabladet.dk')) return SITE_CONFIG['ekstrabladet.dk'];
-  if (hostname.includes('bt.dk')) return SITE_CONFIG['bt.dk'];
-  if (hostname.includes('dr.dk')) return SITE_CONFIG['dr.dk'];
+  const host = window.location.hostname;
+  const isSite = (domain) => host === domain || host.endsWith('.' + domain);
+  if (isSite('dr.dk')) return SITE_CONFIG['dr.dk'];
+  if (isSite('bt.dk')) return SITE_CONFIG['bt.dk'];
+  if (isSite('ekstrabladet.dk')) return SITE_CONFIG['ekstrabladet.dk'];
   return null;
 }
 

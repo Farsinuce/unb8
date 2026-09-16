@@ -15,8 +15,22 @@
     { value: 'openai/gpt-oss-120b:free', label: 'GPT-OSS 120B (free)', group: 'Free models' },
     { value: 'openai/gpt-oss-20b:free', label: 'GPT-OSS 20B (free)', group: 'Free models' },
     { value: 'google/gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite (paid — cheaper)', group: 'Paid models' },
-    { value: 'google/gemini-flash-latest', label: 'Gemini Flash latest (paid — newest, pricier)', group: 'Paid models' }
+    // An OpenRouter alias (catalogue id '~google/gemini-flash-latest') that resolves to
+    // the newest Gemini Flash — it has no model page of its own (openrouter.ai/<id>
+    // 404s), so its pricing link is a catalogue search instead.
+    { value: 'google/gemini-flash-latest', label: 'Gemini Flash latest (paid — newest, pricier)', group: 'Paid models',
+      pricingUrl: 'https://openrouter.ai/models?q=gemini%20flash' }
   ];
+
+  // Where the popup's usage panel sends the user to read a model's price. Paid models
+  // have a page at openrouter.ai/<id> whose header shows $/M prompt and completion
+  // tokens (unless an option overrides it, see above); for Auto / free models the paid
+  // tokens on the counter are historical, so fall back to the model catalogue.
+  window.unb8PricingUrl = function (model) {
+    if (!model || model === 'auto' || model.endsWith(':free')) return 'https://openrouter.ai/models';
+    const opt = MODEL_OPTIONS.find(o => o.value === model);
+    return (opt && opt.pricingUrl) || ('https://openrouter.ai/' + model);
+  };
 
   const select = document.getElementById('model');
   if (!select) return;

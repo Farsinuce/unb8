@@ -19,7 +19,8 @@
     .usage-line + .usage-line { margin-top: 4px; }
     .usage-line .val { font-weight: 700; }
     .usage-free .tag { color: #2e7d32; font-weight: 600; }
-    .usage-paid { color: #b26a00; }
+    .usage-paid .tag { color: #b26a00; font-weight: 600; }
+    .usage-paid a { font-size: 12px; margin-left: 4px; }
     .usage-empty { font-size: 12px; color: #888; }
     .usage-caption { font-size: 11px; color: #888; margin-top: 6px; }
 
@@ -51,17 +52,20 @@
 
     <div id="status"></div>
 
-    <!-- Usage (tokens + cost) — highest priority, at the top -->
+    <!-- Usage (tokens, free vs paid) — highest priority, at the top. No cost figure:
+         estimating it proved unreliable, so the paid line links to the model's price
+         on OpenRouter and the tooltip gives the prompt/completion split instead. -->
     <div class="usage-panel" id="usagePanel"
-         title="Total OpenRouter tokens used since install — across every teaser headline and article rewrite on all tabs, including automatic fallback retries when a free model is rate-limited. Free models cost nothing; paid usage shows an estimated cost (tokens × the model's price, hence the ~).">
+         title="Total OpenRouter tokens used since install — across every teaser headline and article rewrite on all tabs, including automatic fallback retries when a free model is rate-limited. Free models cost nothing. For paid models, multiply the tokens by the model's price (pricing link); your exact spend is on openrouter.ai/activity.">
       <div class="usage-line usage-free" id="usageFree" style="display:none;">
         <span class="val" id="freeTokens">0</span> tokens <span class="tag">· free</span>
       </div>
       <div class="usage-line usage-paid" id="usagePaid" style="display:none;">
-        <span class="val" id="paidCost">~$0.00</span> on paid models <span id="paidTokens"></span>
+        <span class="val" id="paidTokens">0</span> tokens <span class="tag">· paid</span>
+        <a id="pricingLink" href="https://openrouter.ai/models" target="_blank">pricing ↗</a>
       </div>
       <div class="usage-empty" id="usageEmpty">No AI usage yet.</div>
-      <div class="usage-caption">Since install · free models cost nothing · ~ = estimated</div>
+      <div class="usage-caption">Since install · free models cost nothing</div>
     </div>
 
     <!-- Clean this page (universal / experimental) -->
@@ -88,7 +92,7 @@
     <div class="toggle-row">
       <div class="toggle-text">
         <span class="toggle-title" id="lblEnable">Enable unb8</span>
-        <span class="toggle-desc">Rewrite clickbait headlines on supported sites</span>
+        <span class="toggle-desc">Rewrite clickbait headlines on dr.dk (and on bt.dk and ekstrabladet.dk)</span>
       </div>
       <label class="switch">
         <input type="checkbox" id="extensionEnabled" aria-labelledby="lblEnable">
@@ -99,7 +103,7 @@
     <div class="toggle-row">
       <div class="toggle-text">
         <span class="toggle-title" id="lblRewrite">Unbait article pages</span>
-        <span class="toggle-desc">Also rewrite full article text (and inline "Kort nyt" bodies), removing filler — uses more tokens</span>
+        <span class="toggle-desc">Also rewrite full article text (and dr.dk's inline "Kort nyt" bodies), removing filler — uses more tokens</span>
       </div>
       <label class="switch">
         <input type="checkbox" id="rewriteArticles" aria-labelledby="lblRewrite">
