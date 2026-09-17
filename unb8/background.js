@@ -327,8 +327,20 @@ async function handleGenerateTitle(url, providedText, source, headline) {
       const html = response.body;
 
       // 3. Parse HTML (inline on Firefox, via offscreen on Chrome)
-      const parseResult = await parseArticleHtml(html);
+      let parseResult = await parseArticleHtml(html);
       text = parseResult.text;
+
+      // 3b. dr.dk "stories": the page we just fetched is an empty shell around an
+      // <amp-story-player>; the slide text lives in the story document it points at.
+      // Only followed when the page itself yielded nothing usable, so an ordinary
+      // article that merely embeds a story player is still summarized from its own body.
+      if ((!text || text.length < 100) && parseResult.storySrc) {
+        const storyResult = await fetchStoryDocument(parseResult.storySrc, url);
+        if (storyResult) {
+          parseResult = storyResult;
+          text = storyResult.text;
+        }
+      }
 
       if (!text || text.length < 100) {
         console.warn('unb8: Insufficient text extracted.', {
@@ -505,6 +517,36 @@ async function parseHtmlInOffscreen(html) {
       }
     });
   });
+}
+
+// Fetch + parse the AMP story document a dr.dk "stories" shell points at. It lives on the
+// story platform's host (api.nws.ai), NOT on dr.dk, so there is no host permission for
+// it — and none is needed: the platform reflects any Origin in its CORS headers (it has
+// to, the on-page <amp-story-player> loads it cross-origin too), so this is an ordinary
+// CORS fetch like the OpenRouter calls. Verified for chrome-extension:// and
+// moz-extension:// origins, September 2026. Returns null on any failure: the teaser then
+// keeps its original headline and, since failures are not cached, is retried next load.
+async function fetchStoryDocument(storySrc, pageUrl) {
+  let storyUrl;
+  try {
+    storyUrl = new URL(storySrc, pageUrl);
+  } catch {
+    return null;
+  }
+  if (storyUrl.protocol !== 'https:') return null;
+  // The canonical form ends in a slash; the player's href omits it and costs a 301.
+  if (!storyUrl.pathname.endsWith('/')) storyUrl.pathname += '/';
+  try {
+    const response = await fetchWithTimeout(storyUrl.href, 20000, { credentials: 'omit' });
+    if (!response.ok) {
+      console.warn('unb8: story document fetch failed', response.status, storyUrl.href);
+      return null;
+    }
+    return await parseArticleHtml(response.body);
+  } catch (error) {
+    console.warn('unb8: story document fetch failed', error.message, storyUrl.href);
+    return null;
+  }
 }
 
 // Fetch with a timeout that covers reading the full body, not just the headers —

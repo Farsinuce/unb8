@@ -21,6 +21,19 @@ function parseHtml(htmlString) {
   const nextDataEl = doc.querySelector('script#__NEXT_DATA__');
   const nextDataJson = nextDataEl ? nextDataEl.textContent : null;
 
+  // dr.dk "stories" (/stories/<site id>/<slug>) are AMP web stories. The dr.dk page is an
+  // empty shell around an <amp-story-player> whose <a href> points at the real story
+  // document on the story platform (api.nws.ai, CORS-open, so no host permission is
+  // needed). Report that link so the background can follow it; the shell itself has no
+  // text, no <title> and no description to work with.
+  const storyLinkEl = doc.querySelector('amp-story-player a[href]');
+  const storySrc = storyLinkEl ? storyLinkEl.getAttribute('href') : null;
+
+  // Also read BEFORE the strip (which removes <meta>): a story document's editorial
+  // summary. Often empty, but when present it is the most factual line available.
+  const metaDescEl = doc.querySelector('meta[name="description"]');
+  const metaDescription = metaDescEl ? (metaDescEl.getAttribute('content') || '').trim() : '';
+
   // Remove unwanted elements
   const unwantedTags = ['script', 'style', 'noscript', 'iframe', 'svg', 'header', 'footer', 'nav', 'aside', 'link', 'meta'];
   unwantedTags.forEach(tag => {
@@ -41,23 +54,44 @@ function parseHtml(htmlString) {
     'article'
   ];
 
-  let contentElement = doc.body;
+  let text;
 
-  for (const selector of specificSelectors) {
-    const el = doc.querySelector(selector);
-    if (el) {
-      contentElement = el;
-      debug.foundSelector = selector;
-      break;
+  // An AMP web story document (what a dr.dk "stories" shell points at): the content is
+  // the text layers of its <amp-story-page> slides — captions, quotes and fact slides,
+  // typically 3000-4000 chars even for video-led stories. Checked before the selector
+  // ladder, which would only ever reach the <body> fallback here.
+  const storyPages = doc.querySelectorAll('amp-story-page');
+  if (storyPages.length) {
+    const slides = [];
+    storyPages.forEach(page => {
+      // Media elements carry only fallback strings ("Your browser doesn't support HTML5
+      // audio"); the spoken words are separate caption text layers, which stay.
+      page.querySelectorAll('audio, video, amp-audio, amp-video, [fallback]').forEach(el => el.remove());
+      const slideText = collectSpacedText(doc, page);
+      if (slideText) slides.push(slideText);
+    });
+    text = [metaDescription, ...slides].filter(Boolean).join(' ');
+    debug.foundSelector = 'amp-story-page';
+    debug.storySlides = slides.length;
+  } else {
+    let contentElement = doc.body;
+
+    for (const selector of specificSelectors) {
+      const el = doc.querySelector(selector);
+      if (el) {
+        contentElement = el;
+        debug.foundSelector = selector;
+        break;
+      }
     }
-  }
 
-  if (!debug.foundSelector) {
-    debug.foundSelector = 'body (fallback)';
-  }
+    if (!debug.foundSelector) {
+      debug.foundSelector = 'body (fallback)';
+    }
 
-  // Extract text
-  let text = contentElement.textContent || '';
+    // Extract text
+    text = contentElement.textContent || '';
+  }
 
   // Clean up whitespace
   text = text.replace(/\s+/g, ' ').trim();
@@ -122,6 +156,22 @@ function parseHtml(htmlString) {
   // Truncate to avoid token limits (approx 1000 words / 5000 chars should be plenty for a summary/title)
   return {
     text: text.substring(0, 5000),
-    debug: debug
+    debug: debug,
+    // Set only for a story shell page: where the actual story document lives.
+    storySrc: storySrc
   };
+}
+
+// textContent glues adjacent blocks together ("...magt.Spiller de..."). Story slides are
+// built from many small absolutely-positioned text layers with no whitespace between
+// them, so join the individual text nodes with spaces instead.
+function collectSpacedText(doc, root) {
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const parts = [];
+  let node;
+  while ((node = walker.nextNode())) {
+    const t = node.nodeValue.replace(/\s+/g, ' ').trim();
+    if (t) parts.push(t);
+  }
+  return parts.join(' ');
 }

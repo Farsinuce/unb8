@@ -5,24 +5,46 @@
 // (teasers, article pages, inline "Kort nyt") and new work is designed against it.
 // bt.dk and ekstrabladet.dk are supported secondarily through the same pipeline.
 
+// dr.dk sections whose teasers are de-clickbaited (first path segment). An allowlist, not
+// a denylist: an unknown section could be a landing page, and the parser's <main>/<body>
+// fallback would turn its teaser list into a junk headline.
+const DR_ARTICLE_SECTIONS = ['nyheder', 'sporten', 'musik', 'p3', 'event', 'det-bedste-fra-dr'];
+
 // Per-site selector configs — dr.dk first, then the secondary sites.
 const SITE_CONFIG = {
   'dr.dk': {
-    // Four teaser systems (verified July 2026):
+    // Five teaser systems (four verified July 2026, .dre-teaser September 2026):
     //  .hydra-card                              — front page + category pages (/nyheder/udland)
     //  .hydra-latest-news-item--article         — "Seneste nyt" band on the front page
     //  .hydra-latest-news-teaser                — timeline column on /nyheder and /nyheder/seneste
     //  .hydra-latest-news-page-short-news-card  — short-news cards on /nyheder and /nyheder/seneste
-    articleSelector: '.hydra-card, .hydra-latest-news-item--article, .hydra-latest-news-teaser, .hydra-latest-news-page-short-news-card',
-    // Never use a bare 'a': cards contain duplicate/utility anchors (e.g. "Læs hele artiklen").
-    linkSelector: 'a.hydra-card-title, a.hydra-teaser-title',
-    titleSelector: '.hydra-card-title__text, .hydra-teaser-title__text, .hydra-latest-news-item__title-text',
-    // Only real news articles: skips DRTV, /digital/ video stories, /om-dr/, /mad/,
-    // category pages (/nyheder/udland) and other section links.
+    //  .dre-teaser                              — the older component family: every theme page
+    //                                             (/nyheder/<section>/tema/<slug>) and the related-
+    //                                             story "spot" teasers inside article bodies. All its
+    //                                             variants (compact/article/generic) share this shape.
+    articleSelector: '.hydra-card, .hydra-latest-news-item--article, .hydra-latest-news-teaser, .hydra-latest-news-page-short-news-card, .dre-teaser',
+    // Never use a bare 'a': cards contain duplicate/utility anchors (e.g. "Læs hele artiklen",
+    // and .dre-teaser's aria-hidden image link a.dre-teaser-image__link).
+    linkSelector: 'a.hydra-card-title, a.hydra-teaser-title, a.dre-teaser-title',
+    titleSelector: '.hydra-card-title__text, .hydra-teaser-title__text, .hydra-latest-news-item__title-text, .dre-teaser-title__text',
+    // Editorial content only. Each listed section was verified (September 2026) to use
+    // the standard article layout (h1.hydra-article-title__heading + .hydra-article-body).
+    // Skips DRTV, DR Lyd, /om-dr/ + /etik-og-rettelser/ house content, /mad/, /trafik/,
+    // /feature/ + /quiz/ landing pages, category pages (/nyheder/udland) and section links.
     isArticleUrl: (u) => {
       if (!u.hostname.endsWith('dr.dk')) return false;
-      if (!/^\/(nyheder|sporten)\//.test(u.pathname)) return false;
       const segments = u.pathname.split('/').filter(Boolean);
+      // "Stories" (/stories/<site id>/<slug>) are AMP web stories: the page itself is an
+      // empty player shell, so the background follows it to the story document and
+      // reads the slide text from there (see parser.js).
+      if (segments[0] === 'stories') {
+        return segments.length === 3 && /^\d+$/.test(segments[1]);
+      }
+      if (!DR_ARTICLE_SECTIONS.includes(segments[0])) return false;
+      // Theme landing pages (/nyheder/udland/tema/krigen-i-ukraine) have a hyphenated slug
+      // like an article, but hold only a list of teasers — the parser would match <main>
+      // and hand the model ~5000 chars of other headlines. .dre-generic-teaser links to them.
+      if (segments.includes('tema')) return false;
       const slug = segments[segments.length - 1];
       return segments.length >= 2 && slug.includes('-');
     },
@@ -420,21 +442,24 @@ function applyNewTitle(articleContainer, titleElement, originalTitle, newTitle, 
   articleContainer.dataset.unbaitFit = fitMode;
 
   // Store original styles once: the verbatim inline style attribute (for exact
-  // restore), the original font size (fit ceiling) and the computed line clamp.
+  // restore), the original font size (fit ceiling), the computed line clamp and the
+  // original inner HTML for an exact toggle-back. The markup matters on every site,
+  // not just 'fill' ones: dr.dk titles often carry a bold prefix
+  // (<strong class="dre-title-text__prefix">Trump gentager: </strong>, ~30% of theme-
+  // page teasers) that a text-only restore would flatten.
   // For 'fill' sites the visible size is driven by per-line font multipliers, not
   // the element's own font-size, so also capture the rendered box (the space to
-  // reproduce) and the original inner HTML (which holds that multi-line markup)
-  // for an exact toggle-back.
+  // reproduce) and the visible typography.
   if (articleContainer.dataset.originalStyleAttr === undefined) {
     const cs = window.getComputedStyle(titleElement);
     articleContainer.dataset.originalStyleAttr = titleElement.getAttribute('style') || '';
     articleContainer.dataset.originalFontSize = cs.fontSize;
     articleContainer.dataset.originalWebkitLineClamp = cs.webkitLineClamp;
+    articleContainer.dataset.originalTitleHTML = titleElement.innerHTML;
     if (fitMode === 'fill') {
       const rect = titleElement.getBoundingClientRect();
       articleContainer.dataset.originalBoxHeight = String(rect.height);
       articleContainer.dataset.originalBoxWidth = String(rect.width);
-      articleContainer.dataset.originalTitleHTML = titleElement.innerHTML;
       articleContainer.dataset.fillTypography = JSON.stringify(captureVisibleTypography(titleElement));
     }
   }
@@ -610,9 +635,11 @@ function setFillTitle(titleElement, container, newTitle) {
 }
 
 function restoreOriginalTitleStyles(container, titleElement) {
-  // Fill sites replaced the whole inner markup (multi-line auto-fit lines), so
-  // restore innerHTML to bring that structure back exactly; others just set text.
-  if (container.dataset.unbaitFit === 'fill' && container.dataset.originalTitleHTML !== undefined) {
+  // Restore the saved inner markup so the site's own structure returns exactly: the
+  // multi-line auto-fit lines on 'fill' sites, the bold title prefix on dr.dk. It is our
+  // own capture of this same element, so writing it back is safe. Plain text is only
+  // the fallback for state saved before the markup was captured.
+  if (container.dataset.originalTitleHTML !== undefined) {
     titleElement.innerHTML = container.dataset.originalTitleHTML;
   } else {
     titleElement.innerText = container.dataset.originalTitle;
@@ -873,7 +900,7 @@ function revertAllTeasers() {
       // leaving the outer headline stuck on the AI text. ownQuery re-derives exactly
       // the element resolveTeaser paired at apply time.
       const titleEl = ownQuery(container, container.dataset.unbaitTitleSelector);
-      // 'fill' sites restore from originalTitleHTML, not originalTitle, so gate on
+      // The restore works from originalTitleHTML, not originalTitle, so gate on
       // finding the element (we know it was processed) rather than a non-empty title.
       if (titleEl) {
         restoreOriginalTitleStyles(container, titleEl);

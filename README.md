@@ -13,7 +13,7 @@
 
 ## Supported sites
 
-*   **dr.dk** — the primary target, and where unb8 gets its attention: the front page, `/nyheder`, `/nyheder/seneste` (including the inline "Kort nyt" items), category pages and article pages (with the optional full-article rewrite).
+*   **dr.dk** — the primary target, and where unb8 gets its attention: the front page, `/nyheder`, `/nyheder/seneste` (including the inline "Kort nyt" items), category pages, theme pages (e.g. `/nyheder/udland/tema/krigen-i-ukraine`), sport, music and feature sections, and article pages (with the optional full-article rewrite). Teasers for DR's swipeable "stories" are rewritten too, based on the story's slide text.
 *   **bt.dk** and **ekstrabladet.dk** — secondary: teaser headlines and article pages work, maintained on a best-effort basis.
 
 ## Installation
