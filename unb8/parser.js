@@ -1,7 +1,8 @@
 // Shared HTML→text extraction. Single source of truth used by both the Chrome
 // offscreen document (offscreen.js) and the Firefox background event page
 // (background.js runs it inline). Depends only on a DOMParser-produced Document,
-// so it runs unchanged in either context.
+// so it runs unchanged in either context. Also loaded ahead of content.js, which
+// uses extractModifiedAt on the live article page.
 
 function parseHtml(htmlString) {
   const parser = new DOMParser();
@@ -33,6 +34,18 @@ function parseHtml(htmlString) {
   // summary. Often empty, but when present it is the most factual line available.
   const metaDescEl = doc.querySelector('meta[name="description"]');
   const metaDescription = metaDescEl ? (metaDescEl.getAttribute('content') || '').trim() : '';
+
+  // Also before the strip (it removes <meta>, <script> and the <header> bylines live in).
+  const modifiedAt = extractModifiedAt(doc);
+
+  // dr.dk live blogs: the page is a short intro plus an empty figure#liveblog-embed that
+  // the client fills with a Norkon Livecenter iframe; the posts never appear in this HTML.
+  // The frame URL is in the page's flight data, so match the raw string (the <script>
+  // holding it is stripped below). The match alone is NOT proof: a "Seneste nyt" permalink
+  // carries flight data for the whole timeline, other items' live-blog frames included —
+  // so it only counts once isLiveblogShell (below) confirms the page is a blog itself.
+  const liveMatch = htmlString.match(/livecenter\.norkon\.net\/frame\/([\w-]+)\/(\d+)/);
+  let liveblog = null;
 
   // Remove unwanted elements
   const unwantedTags = ['script', 'style', 'noscript', 'iframe', 'svg', 'header', 'footer', 'nav', 'aside', 'link', 'meta'];
@@ -87,6 +100,10 @@ function parseHtml(htmlString) {
 
     if (!debug.foundSelector) {
       debug.foundSelector = 'body (fallback)';
+    }
+
+    if (liveMatch && isLiveblogShell(doc, contentElement)) {
+      liveblog = { tenant: liveMatch[1], channel: liveMatch[2] };
     }
 
     // Extract text
@@ -158,8 +175,47 @@ function parseHtml(htmlString) {
     text: text.substring(0, 5000),
     debug: debug,
     // Set only for a story shell page: where the actual story document lives.
-    storySrc: storySrc
+    storySrc: storySrc,
+    // Last-edit time (ms) or null — the cache's "has this story changed?" signal.
+    modifiedAt: modifiedAt,
+    // Set only for a dr.dk live blog: { tenant, channel } of its Norkon Livecenter feed.
+    liveblog: liveblog
   };
+}
+
+// Is this dr.dk page a live blog whose story lives in its Norkon feed? It must carry its
+// own figure#liveblog-embed (an id, not the '#liveblog-embed' href fragments that link
+// INTO blogs), and its own body must be just the short intro: real blogs measured 57-335
+// chars over at most 4 paragraphs (October 2026), while a finished match report that keeps
+// its ticker below runs 674+ chars or 11+ paragraphs — there the report is the better
+// source. Shared with content.js, which asks the same question of the open page.
+function isLiveblogShell(doc, bodyEl) {
+  if (!doc.querySelector('#liveblog-embed')) return false;
+  if (!bodyEl) return true;
+  // Paragraph text only, so it reads the same on a fetched page (scripts stripped) and
+  // on the live page (where the body may hold hydration scripts).
+  const paragraphs = bodyEl.querySelectorAll('p');
+  const length = Array.from(paragraphs, p => p.textContent).join(' ').replace(/\s+/g, ' ').trim().length;
+  return length < 500 && paragraphs.length <= 6;
+}
+
+// The article's last-edit time in ms, or null if the page doesn't say. The cache compares
+// it to tell a developing story's update from an unchanged article (see background.js).
+// Each supported site states it differently — dr.dk: <time itemprop="dateModified">,
+// bt.dk: the article:modified_time meta, ekstrabladet.dk: JSON-LD dateModified — so read
+// all three and take the latest. Works on a fetched document and on the live page alike:
+// content.js (which loads this file) reads it from an open article for the same check.
+function extractModifiedAt(doc) {
+  const stamps = [];
+  const meta = doc.querySelector('meta[property="article:modified_time"]');
+  if (meta) stamps.push(meta.getAttribute('content'));
+  const micro = doc.querySelector('[itemprop~="dateModified"]');
+  if (micro) stamps.push(micro.getAttribute('datetime') || micro.getAttribute('content'));
+  doc.querySelectorAll('script[type="application/ld+json"]').forEach(script => {
+    for (const m of script.textContent.matchAll(/"dateModified"\s*:\s*"([^"]+)"/g)) stamps.push(m[1]);
+  });
+  const times = stamps.map(s => Date.parse(s)).filter(t => !isNaN(t));
+  return times.length ? Math.max(...times) : null;
 }
 
 // textContent glues adjacent blocks together ("...magt.Spiller de..."). Story slides are

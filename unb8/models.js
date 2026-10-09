@@ -12,19 +12,16 @@
     { value: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (free)', group: 'Free models' },
     { value: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B A4B (free)', group: 'Free models' },
     { value: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra 550B (free)', group: 'Free models' },
-    { value: 'openai/gpt-oss-120b:free', label: 'GPT-OSS 120B (free)', group: 'Free models' },
-    { value: 'openai/gpt-oss-20b:free', label: 'GPT-OSS 20B (free)', group: 'Free models' },
     { value: 'google/gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite (paid — cheaper)', group: 'Paid models' },
-    // An OpenRouter alias (catalogue id '~google/gemini-flash-latest') that resolves to
-    // the newest Gemini Flash — it has no model page of its own (openrouter.ai/<id>
-    // 404s), so its pricing link is a catalogue search instead.
-    { value: 'google/gemini-flash-latest', label: 'Gemini Flash latest (paid — newest, pricier)', group: 'Paid models',
-      pricingUrl: 'https://openrouter.ai/models?q=gemini%20flash' }
+    // An OpenRouter router alias that always resolves to the newest Gemini Flash. The '~'
+    // is part of the id: the bare 'google/gemini-flash-latest' isn't in /api/v1/models
+    // and its /endpoints lookup 404s (checked October 2026).
+    { value: '~google/gemini-flash-latest', label: 'Gemini Flash latest (paid — newest, pricier)', group: 'Paid models' }
   ];
 
   // Where the popup's usage panel sends the user to read a model's price. Paid models
   // have a page at openrouter.ai/<id> whose header shows $/M prompt and completion
-  // tokens (unless an option overrides it, see above); for Auto / free models the paid
+  // tokens (an option can override it with a pricingUrl); for Auto / free models the paid
   // tokens on the counter are historical, so fall back to the model catalogue.
   window.unb8PricingUrl = function (model) {
     if (!model || model === 'auto' || model.endsWith(':free')) return 'https://openrouter.ai/models';

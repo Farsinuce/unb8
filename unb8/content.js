@@ -26,13 +26,16 @@ const SITE_CONFIG = {
     // Never use a bare 'a': cards contain duplicate/utility anchors (e.g. "Læs hele artiklen",
     // and .dre-teaser's aria-hidden image link a.dre-teaser-image__link).
     linkSelector: 'a.hydra-card-title, a.hydra-teaser-title, a.dre-teaser-title',
-    titleSelector: '.hydra-card-title__text, .hydra-teaser-title__text, .hydra-latest-news-item__title-text, .dre-teaser-title__text',
+    // The "Seneste nyt" band's outer .hydra-teaser-title__text wraps the inner
+    // .hydra-latest-news-item__title-text that carries DR's 2-line clamp: target the inner
+    // one there (writing into the outer span would delete it and the band would grow).
+    titleSelector: '.hydra-card-title__text, .hydra-teaser-title__text:not(:has(.hydra-latest-news-item__title-text)), .hydra-latest-news-item__title-text, .dre-teaser-title__text',
     // Editorial content only. Each listed section was verified (September 2026) to use
     // the standard article layout (h1.hydra-article-title__heading + .hydra-article-body).
     // Skips DRTV, DR Lyd, /om-dr/ + /etik-og-rettelser/ house content, /mad/, /trafik/,
     // /feature/ + /quiz/ landing pages, category pages (/nyheder/udland) and section links.
     isArticleUrl: (u) => {
-      if (!u.hostname.endsWith('dr.dk')) return false;
+      if (!onDomain(u.hostname, 'dr.dk')) return false;
       const segments = u.pathname.split('/').filter(Boolean);
       // "Stories" (/stories/<site id>/<slug>) are AMP web stories: the page itself is an
       // empty player shell, so the background follows it to the story document and
@@ -48,6 +51,14 @@ const SITE_CONFIG = {
       const slug = segments[segments.length - 1];
       return segments.length >= 2 && slug.includes('-');
     },
+    // Live-blog teasers on the front page each link ONE post of the same blog page:
+    // /nyheder/politik/live-…?focusId=12599962#liveblog-embed. Keep that parameter in the
+    // key so every post gets its own headline (the background reads the post itself).
+    focusParam: 'focusId',
+    // A live-blog CARD links the bare blog URL but is titled after one featured post, and
+    // several cards can point at one blog: key such teasers by their title too (see
+    // articleKey), so the background reads the featured post (fetchLiveblog).
+    liveCardSelector: '.hydra-card-liveblog',
     articlePage: {
       headingSelector: 'h1.hydra-article-title__heading',
       // The visible headline text lives in a span inside the h1
@@ -63,7 +74,9 @@ const SITE_CONFIG = {
       containerSelector: 'article.hydra-latest-news-page-short-news-article',
       headingSelector: 'h2.hydra-latest-news-page-short-news-article__title',
       titleSelector: '.hydra-latest-news-page-short-news-article__title .dre-title-text',
-      bodySelector: '.hydra-latest-news-page-short-news-article__body',
+      // The class is on two nested elements; the outer one also holds DR's "Læs op",
+      // text-size and copy-link buttons, whose React handlers a body restore would kill.
+      bodySelector: '.hydra-latest-news-page-short-news-article__body:not(:has(.hydra-latest-news-page-short-news-article__body))',
       paragraphSelector: 'p.hydra-latest-news-page-short-news-article__paragraph'
     }
   },
@@ -83,8 +96,10 @@ const SITE_CONFIG = {
     // take the original title from the link's aria-label instead.
     titleFromLinkAttr: 'aria-label',
     isArticleUrl: (u) => {
-      if (!u.hostname.endsWith('bt.dk')) return false;
+      if (!onDomain(u.hostname, 'bt.dk')) return false;
       const seg = u.pathname.split('/').filter(Boolean);
+      // Game tiles ("Gæt dagens ord") and video pages have article-like slugs but no story.
+      if (['spil', 'video'].includes(seg[0])) return false;
       return seg.length >= 2 && seg[seg.length - 1].includes('-');
     },
     articlePage: {
@@ -105,11 +120,13 @@ const SITE_CONFIG = {
     // The <a>'s own font-size is a tiny base (the big look comes from the per-line
     // multipliers), so measure the rendered box and grow the replacement to fill it.
     titleFit: 'fill',
-    // Real articles end in a numeric id (…/slug/11227016) or the legacy
-    // article<digits>.ece form. Also accept LIVE blogs under /eblive/ (the user wants
-    // those de-clickbaited too). Podcasts and off-site bold.dk links stay rejected.
+    // Real articles end in a numeric id (…/slug/11227016); the article<digits>.ece form is
+    // now video pages, kept because title + caption still make a useful headline. Also
+    // accept LIVE blogs under /eblive/ (the user wants those de-clickbaited too). Podcasts,
+    // off-site bold.dk links and /side9/ galleries (no text at all) stay rejected.
     isArticleUrl: (u) => {
-      if (!u.hostname.endsWith('ekstrabladet.dk')) return false;
+      if (!onDomain(u.hostname, 'ekstrabladet.dk')) return false;
+      if (u.pathname.startsWith('/side9/')) return false;
       if (u.pathname.startsWith('/eblive/')) return true;
       const last = u.pathname.split('/').filter(Boolean).pop() || '';
       return /^\d+$/.test(last) || /^article\d+\.ece$/i.test(last);
@@ -125,12 +142,16 @@ const SITE_CONFIG = {
   }
 };
 
+// True for the domain itself or a subdomain of it (never "notdr.dk").
+function onDomain(host, domain) {
+  return host === domain || host.endsWith('.' + domain);
+}
+
 function getSiteConfig() {
   const host = window.location.hostname;
-  const isSite = (domain) => host === domain || host.endsWith('.' + domain);
-  if (isSite('dr.dk')) return SITE_CONFIG['dr.dk'];
-  if (isSite('bt.dk')) return SITE_CONFIG['bt.dk'];
-  if (isSite('ekstrabladet.dk')) return SITE_CONFIG['ekstrabladet.dk'];
+  for (const domain of ['dr.dk', 'bt.dk', 'ekstrabladet.dk']) {
+    if (onDomain(host, domain)) return SITE_CONFIG[domain];
+  }
   return null;
 }
 
@@ -154,6 +175,10 @@ const inlineState = new Map();
 // Bumped on disable and on rewrite-mode changes so in-flight article/inline responses
 // from the previous mode are dropped instead of applied.
 let articleEpoch = 0;
+// Bumped only by stop(): a teaser reply requested before a disable / lazy-load switch is
+// dropped. Separate from articleEpoch, which the rewrite-mode toggle bumps without
+// re-scanning teasers (reusing it would strand in-flight teasers on their clickbait).
+let teaserEpoch = 0;
 
 if (config) {
   init();
@@ -237,9 +262,10 @@ function stop() {
   observedNodes.clear();
   clearTimeout(scanTimer);
   articleEpoch++; // drop in-flight article/inline responses
-  revertAllTeasers();
+  teaserEpoch++;  // ...and teaser responses
   revertInlineArticles();
   revertArticlePage();
+  revertAllTeasers();
   console.log('unb8: Disabled, original headlines restored');
 }
 
@@ -247,9 +273,11 @@ function scanPage() {
   if (!settings.enabled) return;
   pruneObservedNodes(); // release observations for nodes the page has since removed
   pruneInlineState();   // release inline items the (virtualized) page has since removed
+  // Article page first: its request carries the on-screen text and edit stamp, so it
+  // should own the URL's pending request when a teaser on the page links to itself.
+  processArticlePage();
   processArticles();
   processInlineArticles();
-  processArticlePage();
 }
 
 // dr.dk virtualizes its timelines, so applied "Kort nyt" items scroll out of the DOM
@@ -260,7 +288,7 @@ function scanPage() {
 function pruneInlineState() {
   inlineState.forEach((state, article) => {
     if (article.isConnected) return;
-    state.titleEl.innerText = state.originalTitle;
+    state.titleEl.innerHTML = state.originalTitleHTML;
     if (state.originalBodyHTML !== null) state.body.innerHTML = state.originalBodyHTML;
     article.querySelector('.unbait-toggle')?.remove();
     delete article.dataset.unbaitInline;
@@ -383,6 +411,21 @@ function resolveTeaser(article) {
   return { link, titleEl, url };
 }
 
+// The cache/fetch key for a teaser's article: origin + path, dropping tracking parameters
+// and fragments — except the site's focusParam, which picks distinct content on one page.
+// A live-blog card (liveCardSelector) shows one featured post under the bare blog URL, so
+// its key also carries a hash of its title: each card gets its own entry and headline
+// (the background ignores the #card= fragment when fetching).
+function articleKey(url, article, headline) {
+  const key = url.origin + url.pathname;
+  const focus = config.focusParam && url.searchParams.get(config.focusParam);
+  if (focus) return `${key}?${config.focusParam}=${encodeURIComponent(focus)}`;
+  if (config.liveCardSelector && article.querySelector(config.liveCardSelector)) {
+    return `${key}#card=${hashString(headline)}`;
+  }
+  return key;
+}
+
 function processArticles() {
   document.querySelectorAll(config.articleSelector).forEach(article => {
     if (article.dataset.unbaitProcessed) return;
@@ -412,17 +455,22 @@ function dispatchTeaser(article) {
   const { link, titleEl, url } = resolved;
   const originalTitle = getOriginalTitle(config, titleEl, link);
 
+  const epoch = teaserEpoch;
+
+  // The site's headline goes along so the background can spot a retitled teaser — the
+  // first sign that a developing story's cached headline is out of date.
   chrome.runtime.sendMessage({
     action: 'generateTitle',
-    url: url.origin + url.pathname
+    url: articleKey(url, article, originalTitle),
+    headline: originalTitle
   }, (response) => {
     if (chrome.runtime.lastError) {
       console.log('unb8: message failed', chrome.runtime.lastError.message);
       return;
     }
-    // Dropped if the user disabled the extension (which reverts and unflags
-    // the teaser) while this request was in flight
-    if (!settings.enabled || !article.dataset.unbaitProcessed) return;
+    // Dropped if the user disabled the extension or switched lazy-loading (both revert
+    // and unflag the teaser, then may re-claim it) while this request was in flight
+    if (!settings.enabled || epoch !== teaserEpoch || !article.dataset.unbaitProcessed) return;
     if (response && response.success && response.title) {
       applyNewTitle(article, titleEl, originalTitle, response.title, { fit: config.titleFit });
     } else {
@@ -480,13 +528,11 @@ function showAiTitle(container, titleElement) {
 }
 
 function fitTextToContainer(textElement, container) {
-  let availableWidth = container.clientWidth;
   let availableHeight = container.clientHeight;
 
   // If the container is very small (e.g. just started rendering), try to use the parent
   if (availableHeight < 20 && container.parentElement) {
     availableHeight = container.parentElement.clientHeight;
-    availableWidth = container.parentElement.clientWidth;
   }
 
   // The replacement must never look bigger than the site's own headline: use the
@@ -503,23 +549,28 @@ function fitTextToContainer(textElement, container) {
   textElement.style.display = 'block'; // Ensure it takes up space
   textElement.style.webkitLineClamp = 'unset'; // Disable line clamping during measurement
   textElement.style.overflow = 'visible';
+  textElement.style.lineHeight = '1.2'; // Standardize line height for calculation
 
-  let lo = minSize;
-  let hi = maxSize;
-  let bestSize = minSize;
-
-  // Binary search for the largest size (<= original) whose text fits the height
-  while (lo <= hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    textElement.style.fontSize = mid + 'px';
-    textElement.style.lineHeight = '1.2'; // Standardize line height for calculation
-
-    // Check if the actual content height fits, with a small tolerance (10%)
-    if (textElement.scrollHeight <= availableHeight * 1.1) {
-      bestSize = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
+  // Fast path: nearly every teaser fits at its original size (the card grows with its
+  // text), so one measurement settles it; search only on overflow. Same result as
+  // searching the whole range, at a fraction of the forced layouts.
+  const fits = () => textElement.scrollHeight <= availableHeight * 1.1; // 10% tolerance
+  textElement.style.fontSize = maxSize + 'px';
+  let bestSize = maxSize;
+  if (!fits()) {
+    // Binary search for the largest size (< original) whose text fits the height
+    let lo = minSize;
+    let hi = maxSize - 1;
+    bestSize = minSize;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      textElement.style.fontSize = mid + 'px';
+      if (fits()) {
+        bestSize = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
   }
 
@@ -794,6 +845,9 @@ function applyInlineArticle(cfg, article, titleEl, body, originalTitle, newTitle
   const state = {
     cfg, article, titleEl, body,
     originalTitle,
+    // The markup, not just the text: DR titles often start with a bold prefix
+    // (<strong class="dre-title-text__prefix">) that a text-only restore would flatten.
+    originalTitleHTML: titleEl.innerHTML,
     newTitle,
     paragraphs: paragraphs || null,
     originalBodyHTML: paragraphs ? body.innerHTML : null,
@@ -820,7 +874,7 @@ function addInlineToggleButton(cfg, article, state) {
     e.preventDefault();
     e.stopPropagation();
     if (state.showingAi) {
-      state.titleEl.innerText = state.originalTitle;
+      state.titleEl.innerHTML = state.originalTitleHTML;
       if (state.originalBodyHTML !== null) state.body.innerHTML = state.originalBodyHTML;
       state.showingAi = false;
       setButtonState(btn, false);
@@ -838,7 +892,7 @@ function addInlineToggleButton(cfg, article, state) {
 function revertInlineArticles() {
   const cfg = config.inlineArticle;
   inlineState.forEach((state) => {
-    state.titleEl.innerText = state.originalTitle;
+    state.titleEl.innerHTML = state.originalTitleHTML;
     if (state.originalBodyHTML !== null) state.body.innerHTML = state.originalBodyHTML;
     (state.article.querySelector(cfg.headingSelector) || state.article)
       .querySelector('.unbait-toggle')?.remove();
@@ -886,8 +940,11 @@ function setButtonState(btn, showingAi) {
   btn.setAttribute('aria-pressed', String(showingAi));
 }
 
-function revertAllTeasers() {
-  document.querySelectorAll('[data-unbait-processed]').forEach(container => {
+// `root` scopes the revert to a subtree: an article body rebuilt from its innerHTML
+// snapshot re-creates the "Læs også" teasers inside it with our flags and AI text but
+// without the toggle's listeners — reverting them lets the next scan re-claim them.
+function revertAllTeasers(root = document) {
+  root.querySelectorAll('[data-unbait-processed]').forEach(container => {
     // The article-page <h1> also carries unbaitProcessed but is owned by revertArticlePage.
     if (config.articlePage && container.matches(config.articlePage.headingSelector)) return;
     // Inline short-news items are owned by revertInlineArticles.
@@ -962,21 +1019,31 @@ function processArticlePage() {
   // itself) and skip the body rewrite for this navigation (headline-only).
   const docTitle = (document.title || '').split(' | ')[0].trim();
   const originalTitle = (staleReuse && docTitle) ? docTitle : heading.innerText.trim();
-  const text = staleReuse ? '' : extractArticleText(ap, body);
+  // A live blog's DOM holds neither its posts (they load in a Norkon iframe) nor an edit
+  // stamp that moves with them: send nothing and let the background read the blog's feed
+  // (headline only). isLiveblogShell is in parser.js, shared with the fetch path.
+  const isLiveblog = isLiveblogShell(document, body);
+  const useDom = !staleReuse && !isLiveblog;
+  const text = useDom ? extractArticleText(ap, body) : '';
+  // The edit stamp of the version on screen (extractModifiedAt is in parser.js): the
+  // background reuses a cached headline/rewrite only if it was made from this version,
+  // since a developing story keeps its URL. Distrusted after a reused-node navigation,
+  // like the body text.
+  const modifiedAt = useDom ? extractModifiedAt(document) : null;
   const epoch = articleEpoch;
 
-  if (settings.rewriteArticles && !staleReuse && text.length >= 200) {
-    chrome.runtime.sendMessage({ action: 'rewriteArticle', url, title: originalTitle, text }, (response) => {
+  if (settings.rewriteArticles && useDom && text.length >= 200) {
+    chrome.runtime.sendMessage({ action: 'rewriteArticle', url, title: originalTitle, text, modifiedAt }, (response) => {
       if (chrome.runtime.lastError || !isArticleResponseCurrent(epoch, heading, url)) return;
       if (response && response.success) {
         applyArticleRewrite(ap, heading, body, originalTitle, response.title, response.paragraphs);
       } else {
         console.log('unb8: article rewrite failed, falling back to headline only.', response?.error);
-        requestArticleHeadline(ap, heading, url, originalTitle, text, epoch);
+        requestArticleHeadline(ap, heading, url, originalTitle, text, modifiedAt, epoch);
       }
     });
   } else {
-    requestArticleHeadline(ap, heading, url, originalTitle, text, epoch);
+    requestArticleHeadline(ap, heading, url, originalTitle, text, modifiedAt, epoch);
   }
 }
 
@@ -989,9 +1056,9 @@ function isArticleResponseCurrent(epoch, heading, url) {
     (window.location.origin + window.location.pathname) === url;
 }
 
-function requestArticleHeadline(ap, heading, url, originalTitle, text, epoch) {
+function requestArticleHeadline(ap, heading, url, originalTitle, text, modifiedAt, epoch) {
   // Pass the already-rendered text along so the background skips re-fetching the page.
-  chrome.runtime.sendMessage({ action: 'generateTitle', url, text }, (response) => {
+  chrome.runtime.sendMessage({ action: 'generateTitle', url, text, modifiedAt }, (response) => {
     if (chrome.runtime.lastError || !isArticleResponseCurrent(epoch, heading, url)) return;
     if (response && response.success && response.title) {
       applyArticleRewrite(ap, heading, null, originalTitle, response.title, null);
@@ -1017,10 +1084,17 @@ function extractArticleText(ap, body) {
 
 // Applies a new headline and (when paragraphs are given) a rewritten body.
 function applyArticleRewrite(ap, heading, body, originalTitle, newTitle, paragraphs) {
+  // Keep the title's markup (DR's bold prefix) for an exact restore — but only from a
+  // distinct text span still showing the original: after a reused-node SPA navigation
+  // the heading may hold our previous AI text (originalTitle then comes from <title>).
+  const textEl = ap.headingTextSelector && heading.querySelector(ap.headingTextSelector);
+  const norm = (t) => (t || '').replace(/\s+/g, ' ').trim();
+  const originalTitleHTML = (textEl && norm(textEl.textContent) === norm(originalTitle)) ? textEl.innerHTML : null;
   articleState = {
     heading,
     body,
     originalTitle,
+    originalTitleHTML,
     newTitle,
     paragraphs,
     originalBodyHTML: (body && paragraphs) ? body.innerHTML : null,
@@ -1038,6 +1112,17 @@ function setArticleHeadline(ap, heading, title) {
   const textEl = (ap.headingTextSelector && heading.querySelector(ap.headingTextSelector)) || heading;
   textEl.innerText = title;
   heading.setAttribute('aria-label', title);
+}
+
+// Put the site's own headline back: its saved markup when we have it, else the text.
+function restoreArticleHeadline(ap, state) {
+  const textEl = ap.headingTextSelector && state.heading.querySelector(ap.headingTextSelector);
+  if (textEl && state.originalTitleHTML !== null) {
+    textEl.innerHTML = state.originalTitleHTML;
+    state.heading.setAttribute('aria-label', state.originalTitle);
+  } else {
+    setArticleHeadline(ap, state.heading, state.originalTitle);
+  }
 }
 
 // Replace the article's paragraphs with the rewritten ones pairwise, in place,
@@ -1096,9 +1181,10 @@ function addArticleToggleButton(ap, heading) {
     if (!articleState) return;
 
     if (articleState.showingAi) {
-      setArticleHeadline(ap, articleState.heading, articleState.originalTitle);
+      restoreArticleHeadline(ap, articleState);
       if (articleState.originalBodyHTML !== null) {
         articleState.body.innerHTML = articleState.originalBodyHTML;
+        revertAllTeasers(articleState.body);
       }
       articleState.showingAi = false;
       setButtonState(btn, false);
@@ -1121,9 +1207,10 @@ function revertArticlePage() {
   const ap = config.articlePage;
   if (!ap) return;
   if (articleState) {
-    setArticleHeadline(ap, articleState.heading, articleState.originalTitle);
+    restoreArticleHeadline(ap, articleState);
     if (articleState.originalBodyHTML !== null && articleState.body) {
       articleState.body.innerHTML = articleState.originalBodyHTML;
+      revertAllTeasers(articleState.body);
     }
     articleState.heading.querySelector('.unbait-toggle')?.remove();
     delete articleState.heading.dataset.unbaitProcessed;

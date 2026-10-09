@@ -1,24 +1,48 @@
 // unb8 service worker: caching, article fetching, OpenRouter calls with free-model fallback.
 
 // Curated free models, in preferred order (hand-picked for Danish quality, verified
-// against /api/v1/models July 2026). Used as the head of the auto chain and as the
-// fallback whenever live discovery (getFreeModelChain) is unavailable.
+// against /api/v1/models October 2026 — the GPT-OSS :free variants are gone). Used as
+// the head of the auto chain and as the fallback whenever live discovery
+// (getFreeModelChain) is unavailable. Keep in step with models.js.
 const FREE_MODEL_CHAIN = [
   'google/gemma-4-31b-it:free',
   'google/gemma-4-26b-a4b-it:free',
-  'nvidia/nemotron-3-ultra-550b-a55b:free',
-  'openai/gpt-oss-120b:free',
-  'openai/gpt-oss-20b:free'
+  'nvidia/nemotron-3-ultra-550b-a55b:free'
 ];
+
+// OpenRouter's free-tier limits count per ACCOUNT, not per model: once the daily or
+// per-minute quota is used up (or the balance is negative), every ':free' model answers
+// the same way. The block is stored (the Chrome service worker loses module state) so
+// requests stop walking the whole chain — and stop fetching articles — until it lifts.
+const FREE_BLOCK_KEY = 'unbait_free_block_v1';
+const FREE_BLOCK_NEGATIVE_BALANCE_MS = 30 * 60 * 1000;
 
 // OpenRouter rotates its free models, so once a day we fetch the live catalogue and
 // rebuild the auto chain (see getFreeModelChain) so it never goes stale.
 const FREE_MODELS_CACHE_KEY = 'unbait_free_models_v1';
 const FREE_MODELS_TTL_MS = 24 * 60 * 60 * 1000; // 1 day
 
-const CACHE_PREFIX_TITLE = 'unbait_cache_v2_';
-const CACHE_PREFIX_REWRITE = 'unbait_rewrite_v1_';
+// v3/v2 entries carry the article `version` they were generated from (see articleVersion);
+// bumping the prefixes lets pruneCache drop the unversioned older entries at startup.
+const CACHE_PREFIX_TITLE = 'unbait_cache_v3_';
+const CACHE_PREFIX_REWRITE = 'unbait_rewrite_v2_';
 const CACHE_TTL_MS = 2 * 24 * 60 * 60 * 1000; // 2 days
+
+// A cached headline is only as good as the article it was generated from, and breaking
+// stories keep their URL while the text underneath them changes for hours. So a teaser's
+// cache hit is re-checked against the live article (one fetch, no model call) once it is
+// older than an interval that scales with how recently the article was last edited: a
+// story edited 20 minutes ago is re-checked every 5 minutes, a day-old one every 2 hours.
+const REVALIDATE_MIN_MS = 5 * 60 * 1000;
+const REVALIDATE_MAX_MS = 2 * 60 * 60 * 1000;
+const RECHECK_RETRY_MS = 5 * 60 * 1000; // after a failed re-check
+const MAX_SEEN_HEADLINES = 8;
+
+// dr.dk live blogs are served by Norkon Livecenter. Its JSON API is CORS-open
+// (Access-Control-Allow-Origin: *, verified October 2026), so — like the story platform
+// in fetchStoryDocument — no host permission is needed.
+const NORKON_BASE = 'https://livecenter.norkon.net/';
+const LIVEBLOG_MAX_CHARS = 4000;
 
 // Lifetime token counter (experimental universal mode + all other model calls).
 // Deliberately NOT prefixed unbait_cache_ / unbait_rewrite_, so pruneCache and the
@@ -80,13 +104,18 @@ chrome.runtime.onInstalled.addListener((details) => {
   // v1.2.7–1.2.8 cached a per-model price map for a paid-cost ESTIMATE the popup no
   // longer shows (dropped in 1.2.9 — see addUsage). Remove the stale key.
   chrome.storage.local.remove('unbait_model_pricing_v1');
-  // One-time migration: v1.2.6 shipped the "newest Gemini Flash" picker option with
-  // OpenRouter's catalogue alias id ('~'-prefixed), which 404s at the completions
-  // endpoint. v1.2.7 fixed the option value but not already-saved settings — every
-  // request for those users still burns a doomed attempt before falling back.
+  // One-time migration: v1.2.7–1.2.10 offered the "newest Gemini Flash" alias as
+  // 'google/gemini-flash-latest' and migrated stored selections to it, but OpenRouter
+  // only knows the '~'-prefixed router alias (the bare id is absent from /api/v1/models
+  // and its /endpoints lookup 404s, checked October 2026) — so every request silently
+  // fell back to the free chain. Move such selections back to the real id.
+  // Likewise the GPT-OSS ':free' models, gone from OpenRouter since 1.2.10: back to Auto
+  // (the popup does this too, but only once it is opened).
   chrome.storage.local.get('selectedModel', (r) => {
-    if (r.selectedModel === '~google/gemini-flash-latest') {
-      chrome.storage.local.set({ selectedModel: 'google/gemini-flash-latest' });
+    if (r.selectedModel === 'google/gemini-flash-latest') {
+      chrome.storage.local.set({ selectedModel: '~google/gemini-flash-latest' });
+    } else if (r.selectedModel === 'openai/gpt-oss-120b:free' || r.selectedModel === 'openai/gpt-oss-20b:free') {
+      chrome.storage.local.set({ selectedModel: 'auto' });
     }
   });
 });
@@ -106,7 +135,11 @@ function updateKeyBadge() {
 }
 updateKeyBadge();
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.openRouterApiKey) updateKeyBadge();
+  if (area === 'local' && changes.openRouterApiKey) {
+    updateKeyBadge();
+    // A free-tier block belongs to the account behind the old key.
+    chrome.storage.local.remove(FREE_BLOCK_KEY);
+  }
 });
 
 // --- Lifetime token counter -------------------------------------------------
@@ -207,6 +240,105 @@ async function setCached(cacheKey, value) {
   }
 }
 
+// Identifies the version of an article a cached result was generated from: its edit stamp
+// when the page has one (all three supported sites do), otherwise a hash of the extracted
+// text — only comparable within one extraction path, so stamps are preferred.
+function articleVersion(modifiedAt, text) {
+  if (modifiedAt) return 't' + modifiedAt;
+  return text ? 'h' + hashString(text) : null;
+}
+
+// Can a teaser's cache hit be served without re-checking the article? Not once its
+// revalidation interval has passed, and not under a teaser headline the entry hasn't
+// been seen with: editors retitle a developing story's teaser as it moves, so a new
+// title is the earliest sign of an update. (One article can carry several teaser titles;
+// a re-check that finds it unchanged adds the title, see markRevalidated.)
+function isFreshEnough(entry, headline) {
+  const now = Date.now();
+  // A re-check just failed (network, Norkon down): don't retry on every view.
+  if (entry.checkFailedAt && now - entry.checkFailedAt < RECHECK_RETRY_MS) return true;
+  if (headline && !(entry.headlines || []).includes(headline)) return false;
+  return now - (entry.checkedAt || 0) < revalidateAfterMs(entry);
+}
+
+// Recently edited stories are the ones still developing: re-check them often, and
+// back off as the article settles (a sixth of the time since its last edit). A page
+// without an edit stamp is paced by the entry's own age instead.
+function revalidateAfterMs(entry) {
+  const since = Date.now() - (entry.modifiedAt || entry.ts || 0);
+  return Math.min(REVALIDATE_MAX_MS, Math.max(REVALIDATE_MIN_MS, since / 6));
+}
+
+// The re-check found the article unchanged: restart the entry's revalidation clock and
+// remember the teaser headline it was requested under.
+async function markRevalidated(cacheKey, entry, headline) {
+  let headlines = entry.headlines || [];
+  if (headline && !headlines.includes(headline)) {
+    headlines = [...headlines, headline].slice(-MAX_SEEN_HEADLINES);
+  }
+  await setCached(cacheKey, { ...entry, checkedAt: Date.now(), checkFailedAt: 0, headlines });
+}
+
+// A re-check found a new article version but no new headline could be made (model outage,
+// the free tier just got blocked, an empty answer): keep showing the last good headline and
+// retry after RECHECK_RETRY_MS instead of on every view. checkedAt and the headline list
+// stay as they were, so the re-check runs again once the back-off ends.
+async function keepCachedAfterFailure(cacheKey, cachedTitle, error) {
+  if (!cachedTitle) return { success: false, error };
+  await setCached(cacheKey, { ...cachedTitle, checkFailedAt: Date.now() });
+  return { success: true, title: cachedTitle.title, cached: true };
+}
+
+// When the free tier is blocked AND only free models would be tried (Auto or a ':free'
+// pick), the time the block lifts; otherwise null — a selected paid model still answers.
+async function freeTierBlockedUntil() {
+  const r = await chrome.storage.local.get([FREE_BLOCK_KEY, 'selectedModel']);
+  const until = (r[FREE_BLOCK_KEY] && r[FREE_BLOCK_KEY].until) || 0;
+  if (until <= Date.now()) return null;
+  const selected = r.selectedModel || 'auto';
+  return (selected === 'auto' || selected.endsWith(':free')) ? until : null;
+}
+
+function freeTierBlockedMessage(until) {
+  return `OpenRouter free-model limit reached — paused until ${new Date(until).toLocaleTimeString()}`;
+}
+
+// Does this failed free-model response mean the ACCOUNT's free tier is blocked (so
+// every other ':free' model would fail the same way)? Returns when to try again, or
+// null for a per-model failure worth falling back on (e.g. a provider's upstream 429).
+// Read from the JSON body: OpenRouter's CORS hides the X-RateLimit-* response headers.
+function freeTierBlockFrom(status, body) {
+  let message = '';
+  let reset = 0;
+  try {
+    const err = JSON.parse(body).error || {};
+    message = String(err.message || '');
+    reset = Number(err.metadata && err.metadata.headers && err.metadata.headers['X-RateLimit-Reset']) || 0;
+  } catch { /* not JSON */ }
+  const now = Date.now();
+  if (status === 429 && /free-models-per-min/i.test(message)) {
+    return (reset > now && reset - now < 5 * 60 * 1000) ? reset : now + 60 * 1000;
+  }
+  if (status === 429 && /free-models-per-day/i.test(message)) {
+    if (reset > now) return reset;
+    const midnight = new Date(now);
+    midnight.setUTCHours(24, 0, 0, 0); // the daily quota resets at 00:00 UTC
+    return midnight.getTime();
+  }
+  // 402 on a free model = negative balance; lifts when the user tops up, so re-try soon.
+  if (status === 402) return now + FREE_BLOCK_NEGATIVE_BALANCE_MS;
+  return null;
+}
+
+// Stable 36-radix string hash (same function as in content.js and universal.js).
+function hashString(s) {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) {
+    h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+  }
+  return (h >>> 0).toString(36);
+}
+
 // De-duplicate concurrent requests for the same URL (the same article often
 // appears in several teasers on one page).
 const pendingTitleRequests = new Map();
@@ -228,7 +360,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'generateTitle') {
     let pending = pendingTitleRequests.get(request.url);
     if (!pending) {
-      pending = handleGenerateTitle(request.url, request.text, request.source, request.headline)
+      pending = handleGenerateTitle(request.url, request.text, request.source, request.headline, request.modifiedAt)
         .finally(() => pendingTitleRequests.delete(request.url));
       pendingTitleRequests.set(request.url, pending);
     }
@@ -239,7 +371,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'rewriteArticle') {
     let pending = pendingRewriteRequests.get(request.url);
     if (!pending) {
-      pending = handleRewriteArticle(request.url, request.title, request.text)
+      pending = handleRewriteArticle(request.url, request.title, request.text, request.modifiedAt)
         .finally(() => pendingRewriteRequests.delete(request.url));
       pendingRewriteRequests.set(request.url, pending);
     }
@@ -268,9 +400,13 @@ async function handleTestConnection() {
     }
     keyConfirmed = keyRes.ok;
   } catch (e) { /* network hiccup — let the completion test below surface it */ }
-  const result = await callOpenRouterWithFallback('Reply with the single word: OK', { maxTokensFree: 500, maxTokensPaid: 50 });
+  // A test must see the account as it is now (e.g. just topped up), so it ignores a
+  // stored free-tier block; a free model answering lifts the block.
+  const result = await callOpenRouterWithFallback('Reply with the single word: OK', { maxTokensFree: 500, maxTokensPaid: 50, ignoreFreeBlock: true });
   if (result.success) {
-    return { success: true, model: result.model };
+    // `selected` lets the popup flag a chosen model that didn't answer (fallback hid it).
+    const { selectedModel } = await chrome.storage.local.get('selectedModel');
+    return { success: true, model: result.model, selected: selectedModel || 'auto' };
   }
   const authFailed = /HTTP 401/.test(result.error || '');
   if (authFailed) {
@@ -279,7 +415,9 @@ async function handleTestConnection() {
   return { success: false, keyValid: keyConfirmed, error: result.error };
 }
 
-async function handleGenerateTitle(url, providedText, source, headline) {
+// `headline` is the headline as the page shows it (teasers and universal mode);
+// `modifiedAt` is the edit stamp content.js read from an open article page.
+async function handleGenerateTitle(url, providedText, source, headline, modifiedAt) {
   try {
     const settings = await chrome.storage.local.get(['extensionEnabled']);
     // Universal mode is a manual, explicit one-shot action, so it runs even when the
@@ -288,11 +426,29 @@ async function handleGenerateTitle(url, providedText, source, headline) {
       return { success: false, error: 'Extension is disabled' };
     }
 
-    // 1. Check Cache (identical keys mean an already-cleaned headline is free to reuse)
+    // 1. Check Cache. Synthetic keys (universal://, shortnews://) hash the text they were
+    // made from, so their hits are always current. A real article URL is not: a developing
+    // story keeps its URL while the text changes, so its hit must still match the article.
+    // An article page compares the edit stamp it read from the open page; a teaser trusts
+    // the entry until its revalidation interval runs out or the site retitles the teaser.
     const cacheKey = CACHE_PREFIX_TITLE + url;
     const cachedTitle = await getCached(cacheKey);
+    const isArticleUrl = /^https?:/i.test(url);
+    const pageVersion = modifiedAt ? articleVersion(modifiedAt, null) : null;
     if (cachedTitle) {
-      return { success: true, title: cachedTitle.title, cached: true };
+      const current = !isArticleUrl ||
+        (pageVersion ? cachedTitle.version === pageVersion : isFreshEnough(cachedTitle, headline));
+      if (current) {
+        return { success: true, title: cachedTitle.title, cached: true };
+      }
+    }
+
+    // 1a. While the free tier is blocked no new headline can be made, so don't fetch
+    // anything: keep showing a cached headline that is due for a re-check, else fail fast.
+    const blockedUntil = await freeTierBlockedUntil();
+    if (blockedUntil) {
+      if (cachedTitle) return { success: true, title: cachedTitle.title, cached: true };
+      return { success: false, error: freeTierBlockedMessage(blockedUntil) };
     }
 
     // 1b. Universal (experimental): visible-text-only, NEVER fetch. A cache miss here
@@ -316,57 +472,67 @@ async function handleGenerateTitle(url, providedText, source, headline) {
       return { success: false, error: apiResult.error || 'AI generation failed' };
     }
 
-    // 2. Get article text: either provided by the content script (article pages,
-    // already rendered) or by fetching + parsing the article HTML.
-    let text = (providedText && providedText.length >= 100) ? providedText : null;
-    if (!text) {
-      const response = await fetchWithTimeout(url, 20000);
-      if (!response.ok) {
-        return { success: false, error: `Article fetch failed: HTTP ${response.status}` };
-      }
-      const html = response.body;
-
-      // 3. Parse HTML (inline on Firefox, via offscreen on Chrome)
-      let parseResult = await parseArticleHtml(html);
-      text = parseResult.text;
-
-      // 3b. dr.dk "stories": the page we just fetched is an empty shell around an
-      // <amp-story-player>; the slide text lives in the story document it points at.
-      // Only followed when the page itself yielded nothing usable, so an ordinary
-      // article that merely embeds a story player is still summarized from its own body.
-      if ((!text || text.length < 100) && parseResult.storySrc) {
-        const storyResult = await fetchStoryDocument(parseResult.storySrc, url);
-        if (storyResult) {
-          parseResult = storyResult;
-          text = storyResult.text;
+    // 2. Get article text: the text the content script already rendered (article pages
+    // and inline items), unless this is a time-based re-check of a cached headline,
+    // which must look at the article as published. Otherwise fetch + parse it.
+    let article;
+    if (providedText && providedText.length >= 100 && (!cachedTitle || pageVersion)) {
+      article = { text: providedText, modifiedAt: modifiedAt || null, version: pageVersion };
+    } else if (!isArticleUrl) {
+      return { success: false, error: `Not enough text to work with (${providedText ? providedText.length : 0} chars)` };
+    } else {
+      // A cached live blog's Norkon channel (and featured post) is known, so a re-check
+      // goes straight to Norkon.
+      article = await fetchArticle(url, {
+        headline,
+        liveblog: cachedTitle && cachedTitle.liveblog,
+        postId: cachedTitle && cachedTitle.postId
+      });
+      if (cachedTitle) {
+        if (article.error) {
+          // Can't check right now: keep serving the last good headline and retry in a
+          // few minutes (not on every view of the teaser).
+          await setCached(cacheKey, { ...cachedTitle, checkFailedAt: Date.now() });
+          return { success: true, title: cachedTitle.title, cached: true };
         }
+        if (cachedTitle.version && article.version === cachedTitle.version) {
+          await markRevalidated(cacheKey, cachedTitle, headline);
+          return { success: true, title: cachedTitle.title, cached: true };
+        }
+        console.log(`unb8: article changed since its headline was cached, regenerating ${url}`);
       }
-
-      if (!text || text.length < 100) {
-        console.warn('unb8: Insufficient text extracted.', {
-          url,
-          textLength: text ? text.length : 0,
-          debug: parseResult.debug
-        });
-        return { success: false, error: `Could not extract sufficient text (found ${text ? text.length : 0} chars). Selector: ${parseResult.debug?.foundSelector}` };
+      if (article.error) {
+        return { success: false, error: article.error };
       }
     }
 
-    // 4. Call OpenRouter API
-    const prompt = buildHeadlinePrompt(text);
+    // 3. Call OpenRouter API
+    const prompt = buildHeadlinePrompt(article.text);
     const apiResult = await callOpenRouterWithFallback(prompt, { maxTokensFree: 1000, maxTokensPaid: 100 });
 
-    // 5. Cache Result
+    // 4. Cache Result, with the article version it was made from
     if (apiResult.success) {
       const title = cleanHeadline(apiResult.content);
       if (!title) {
-        return { success: false, error: 'Model returned an empty headline' };
+        return keepCachedAfterFailure(cacheKey, cachedTitle, 'Model returned an empty headline');
       }
-      await setCached(cacheKey, { title, ts: Date.now() });
+      const now = Date.now();
+      await setCached(cacheKey, {
+        title,
+        ts: now,
+        checkedAt: now,
+        version: article.version,
+        modifiedAt: article.modifiedAt,
+        liveblog: article.liveblog || null,
+        postId: article.postId || null,
+        // An article-page regeneration has no teaser headline; keep the ones teasers
+        // were already seen with, or the next teaser view would force a re-check.
+        headlines: headline ? [headline] : ((cachedTitle && cachedTitle.headlines) || [])
+      });
       console.log(`unb8: headline via ${apiResult.model} for ${url}`);
       return { success: true, title, model: apiResult.model };
     }
-    return { success: false, error: apiResult.error || 'AI generation failed' };
+    return keepCachedAfterFailure(cacheKey, cachedTitle, apiResult.error || 'AI generation failed');
 
   } catch (error) {
     console.error('Error processing URL:', url, error);
@@ -374,7 +540,7 @@ async function handleGenerateTitle(url, providedText, source, headline) {
   }
 }
 
-async function handleRewriteArticle(url, originalTitle, articleText) {
+async function handleRewriteArticle(url, originalTitle, articleText, modifiedAt) {
   try {
     const settings = await chrome.storage.local.get(['extensionEnabled', 'rewriteArticles']);
     if (settings.extensionEnabled === false) {
@@ -387,9 +553,13 @@ async function handleRewriteArticle(url, originalTitle, articleText) {
       return { success: false, error: `Article text too short to rewrite (${articleText ? articleText.length : 0} chars)` };
     }
 
+    // A rewrite is only reused for the same version of the article. Its text always comes
+    // from the open page (one extraction path), so without an edit stamp the text hash
+    // works as the version too.
+    const version = articleVersion(modifiedAt, articleText);
     const cacheKey = CACHE_PREFIX_REWRITE + url;
     const cachedRewrite = await getCached(cacheKey);
-    if (cachedRewrite) {
+    if (cachedRewrite && cachedRewrite.version === version) {
       return { success: true, ...cachedRewrite, cached: true };
     }
 
@@ -404,7 +574,7 @@ async function handleRewriteArticle(url, originalTitle, articleText) {
       return { success: false, error: 'Could not parse rewrite output' };
     }
 
-    const result = { title: parsed.title, paragraphs: parsed.paragraphs, ts: Date.now() };
+    const result = { title: parsed.title, paragraphs: parsed.paragraphs, ts: Date.now(), version };
     await setCached(cacheKey, result);
     console.log(`unb8: rewrite via ${apiResult.model} for ${url}`);
     return { success: true, ...result, model: apiResult.model };
@@ -465,16 +635,32 @@ Context (may be empty):
 ${context}`;
 }
 
+// Quote marks that pair with each other: straight double, straight single, curly/low-9
+// doubles (U+201C–U+201F), curly/low-9 singles (U+2018–U+201B), guillemets.
+const QUOTE_FAMILIES = ['"', "'", '“”„‟', '‘’‚‛', '«»'];
+
 function cleanHeadline(raw) {
   if (!raw) return '';
-  // Models wrap output in markdown, quotes or labels despite instructions.
-  let title = raw.trim().split('\n')[0].trim();
+  // Models wrap output in markdown, quotes or labels despite instructions, and now and
+  // then open with a preamble line ("Her er en faktuel overskrift:") — take the first
+  // line that isn't one.
+  const lines = raw.split('\n').map(l => l.trim()).filter(Boolean);
+  // Judge each line without its markdown, so '**Faktuel overskrift:**' counts as a label.
+  const bare = l => l.replace(/^#{1,6}\s*/, '').replace(/^[*_`]+|[*_`]+$/g, '').trim();
+  let title = lines.find(l => bare(l) && !bare(l).endsWith(':')) || lines[0] || '';
   title = title.replace(/^#{1,6}\s*/, '');                          // markdown heading
   title = title.replace(/^[*_`]+|[*_`]+$/g, '').trim();             // markdown emphasis
   title = title.replace(/^(overskrift|headline)\s*[:\-]\s*/i, '');  // label prefix
   title = title.replace(/^[*_`]+|[*_`]+$/g, '').trim();             // emphasis inside label
-  // Strip wrapping quotes, incl. curly and Danish low-9 styles (U+2018–U+201F)
-  title = title.replace(/^["'«»‘-‟]+|["'«»‘-‟]+$/g, '').trim();
+  // Strip ONE pair of wrapping quotes (incl. curly, guillemet and Danish low-9 styles), and
+  // only when it really wraps the whole line: no quote mark of the same kind inside.
+  // 'Ekspert: "Det er en katastrofe"' and '"Nej": Kvinde siger "aldrig"' keep their
+  // quotes — those belong to the headline; '„Ekspert: »Nej«“' loses only the outer pair.
+  const wrapped = title.match(/^(["'«»‘-‟])([\s\S]*)["'«»‘-‟]$/);
+  if (wrapped) {
+    const family = QUOTE_FAMILIES.find(f => f.includes(wrapped[1]));
+    if (![...wrapped[2]].some(ch => family.includes(ch))) title = wrapped[2].trim();
+  }
   return title;
 }
 
@@ -517,6 +703,199 @@ async function parseHtmlInOffscreen(html) {
       }
     });
   });
+}
+
+// Fetch the article behind `url` and extract its text for the model (no model call).
+// Returns { text, modifiedAt, version, liveblog?, postId? } or { error }, never throws: a
+// failed re-check of a cached headline must not be mistaken for a changed article. The
+// only query parameter content.js keeps in `url` is dr.dk's live-blog ?focusId=<post id>
+// (a #card= fragment only makes the cache key unique and is ignored here). `headline` is
+// the teaser's title; `liveblog` / `postId` come from a cached entry being re-checked.
+async function fetchArticle(url, { headline, liveblog, postId } = {}) {
+  let pageUrl, focusId, cardTitle;
+  try {
+    const u = new URL(url);
+    pageUrl = u.origin + u.pathname;
+    // Only a live-blog card key (#card=<title hash>) stands for one featured post, found
+    // by its title and then pinned by id. A bare blog URL is shared by the blog page and
+    // every teaser linking it with some post's title, so it must always follow the newest
+    // posts — matching titles there would pin whichever post the first teaser named.
+    const isCard = u.hash.startsWith('#card=');
+    focusId = u.searchParams.get('focusId') || (isCard ? postId : null) || null;
+    cardTitle = isCard ? headline : null;
+  } catch {
+    return { error: 'Invalid article URL' };
+  }
+  // A known live blog's Norkon channel never changes, so a re-check skips the page.
+  if (liveblog) {
+    const live = await fetchLiveblog(liveblog, focusId, cardTitle, pageUrl);
+    if (!live.error) return live;
+    // Fall through: the page itself will say whether it is still that live blog.
+  }
+  try {
+    const response = await fetchWithTimeout(pageUrl, 20000);
+    if (!response.ok) {
+      return { error: `Article fetch failed: HTTP ${response.status}` };
+    }
+
+    // Parse HTML (inline on Firefox, via offscreen on Chrome)
+    let parseResult = await parseArticleHtml(response.body);
+
+    // dr.dk live blogs: the posts are not in the page, only in the Norkon feed. Never fall
+    // back to the page's own text — its short intro is from when the blog was opened, and
+    // a headline made from it is exactly the stale headline this path exists to avoid.
+    if (parseResult.liveblog) {
+      return await fetchLiveblog(parseResult.liveblog, focusId, cardTitle, pageUrl);
+    }
+
+    let text = parseResult.text;
+
+    // dr.dk "stories": the page we just fetched is an empty shell around an
+    // <amp-story-player>; the slide text lives in the story document it points at.
+    // Only followed when the page itself yielded nothing usable, so an ordinary
+    // article that merely embeds a story player is still summarized from its own body.
+    if ((!text || text.length < 100) && parseResult.storySrc) {
+      const storyResult = await fetchStoryDocument(parseResult.storySrc, pageUrl);
+      if (storyResult) {
+        parseResult = storyResult;
+        text = storyResult.text;
+      }
+    }
+
+    if (!text || text.length < 100) {
+      console.warn('unb8: Insufficient text extracted.', {
+        url,
+        textLength: text ? text.length : 0,
+        debug: parseResult.debug
+      });
+      return { error: `Could not extract sufficient text (found ${text ? text.length : 0} chars). Selector: ${parseResult.debug?.foundSelector}` };
+    }
+    const modifiedAt = parseResult.modifiedAt || null;
+    return { text, modifiedAt, version: articleVersion(modifiedAt, text) };
+  } catch (error) {
+    console.warn('unb8: article fetch failed', url, error.message);
+    return { error: error.message };
+  }
+}
+
+// Read a dr.dk live blog from its Norkon Livecenter feed. A front-page teaser for ONE
+// post links the blog with ?focusId=<post id>: the text is then that post alone (each
+// such teaser is a different story under the same page URL). A live-blog CARD links the
+// blog itself but is titled after one post the editors picked (often not the newest), so
+// the post matching `cardTitle` is used alone too. Otherwise — a bare blog URL, or a card
+// with a generic "LIVE Seneste nyt…" title — the text is the newest posts, so the headline
+// follows the latest development; the page's own intro is left out, it dates from when the
+// blog opened. The version is the newest post/edit time among the posts used.
+async function fetchLiveblog({ tenant, channel }, focusId, cardTitle, pageUrl) {
+  const t = encodeURIComponent(tenant);
+  const c = encodeURIComponent(channel);
+  let posts;
+  let single = null;
+  if (focusId) {
+    single = await fetchNorkon(`Bulletin/${t}/${encodeURIComponent(focusId)}/${c}`);
+    if (!single) return { error: `Live blog post ${focusId} not found` };
+    posts = [single];
+  } else {
+    posts = await fetchNorkon(`BulletinFeed/${t}/${c}/Latest/`); // newest first
+    if (!Array.isArray(posts) || !posts.length) return { error: 'Live blog feed unavailable' };
+    single = cardTitle ? findPostByTitle(posts, cardTitle, pageUrl) : null;
+    if (single) posts = [single];
+  }
+
+  const parts = single ? [] : ['Seneste opdateringer i livebloggen:'];
+  let length = parts.join(' ').length;
+  let modifiedAt = 0;
+  for (const post of posts) {
+    const postText = [post.title, htmlToText(post.content && post.content.html)].filter(Boolean).join('. ');
+    if (!postText) continue;
+    if (modifiedAt && length + postText.length > LIVEBLOG_MAX_CHARS) break;
+    parts.push(postText);
+    length += postText.length + 1;
+    modifiedAt = Math.max(modifiedAt, (post.updated || post.created || 0) * 1000);
+  }
+  const text = parts.join(' ').substring(0, 5000);
+  if (text.length < 100) {
+    return { error: `Could not extract sufficient live blog text (found ${text.length} chars)` };
+  }
+  return {
+    text,
+    modifiedAt: modifiedAt || null,
+    version: articleVersion(modifiedAt || null, text),
+    // Stored with the cached headline so a re-check reads Norkon directly — and, for a
+    // card's featured post, reads that same post even once it has left the Latest feed.
+    liveblog: { tenant, channel },
+    postId: single ? single.id : null
+  };
+}
+
+// A live-blog card's title is its featured post's title, sometimes reworded by the front
+// page editors ("Efter 16 timers åbningsdebat: Her er…" for "16 timer senere: Her er…").
+// Match it exactly after normalizing, else to the post sharing most of its content words
+// (at least two, and at least half of the longer title). Filler words don't count, and a
+// card titled with just the blog's own name (all its words in the URL slug, e.g. "LIVE
+// Nobels Fredspris uddeles") matches none — it would otherwise pin the "Velkommen" post.
+const TITLE_STOP_WORDS = new Set(('og i på er til om fra det den de en et at har med for af som ikke kan ' +
+  'vil skal nu så men sig der her live liveblog seneste nyt').split(' '));
+function findPostByTitle(posts, headline, pageUrl) {
+  const norm = s => String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const words = s => new Set(norm(s).split(' ').filter(w => w.length > 1 && !TITLE_STOP_WORDS.has(w)));
+  const target = norm(headline);
+  const want = words(headline);
+  if (want.size < 2) return null;
+  if (pageUrl) {
+    const slug = new Set(norm(pageUrl.split('/').filter(Boolean).pop() || '').split(' '));
+    if ([...want].every(w => slug.has(w))) return null;
+  }
+  let best = null;
+  let bestScore = 0;
+  for (const post of posts) {
+    if (!post || !post.title) continue;
+    if (norm(post.title) === target) return post;
+    const have = words(post.title);
+    let shared = 0;
+    for (const w of have) if (want.has(w)) shared++;
+    if (shared < 2) continue;
+    const score = shared / Math.max(want.size, have.size);
+    if (score > bestScore) { bestScore = score; best = post; }
+  }
+  return bestScore >= 0.5 ? best : null;
+}
+
+// GET a Norkon Livecenter API path; resolves to its `result` payload, or null on failure.
+async function fetchNorkon(path) {
+  try {
+    const response = await fetchWithTimeout(NORKON_BASE + path, 15000, { credentials: 'omit' });
+    if (!response.ok) {
+      console.warn('unb8: live blog fetch failed', response.status, path);
+      return null;
+    }
+    const json = JSON.parse(response.body.replace(/^\uFEFF/, '')); // Norkon sends a BOM
+    return (json && json.success) ? json.result : null;
+  } catch (error) {
+    console.warn('unb8: live blog fetch failed', error.message, path);
+    return null;
+  }
+}
+
+// Norkon post bodies are HTML. Chrome's service worker has no DOMParser, and this is only
+// model input, so stripping tags and decoding the common entities is enough.
+const HTML_ENTITIES = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', shy: '',
+  ndash: '–', mdash: '—', hellip: '…', laquo: '«', raquo: '»',
+  lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', bdquo: '„',
+  aelig: 'æ', AElig: 'Æ', oslash: 'ø', Oslash: 'Ø', aring: 'å', Aring: 'Å',
+  eacute: 'é', Eacute: 'É', auml: 'ä', ouml: 'ö', uuml: 'ü'
+};
+function htmlToText(html) {
+  const codePoint = (m, n) => (n < 0x110000 ? String.fromCodePoint(n) : m);
+  return String(html || '')
+    .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&#(\d+);/g, (m, n) => codePoint(m, parseInt(n, 10)))
+    .replace(/&#x([\da-f]+);/gi, (m, n) => codePoint(m, parseInt(n, 16)))
+    .replace(/&([a-z]+);/gi, (m, name) => HTML_ENTITIES[name] ?? m)
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 // Fetch + parse the AMP story document a dr.dk "stories" shell points at. It lives on the
@@ -573,8 +952,9 @@ async function fetchWithTimeout(url, timeoutMs, options = {}) {
 let freeChainPromise = null;
 
 async function getFreeModelChain() {
+  let cached = null;
   try {
-    const cached = (await chrome.storage.local.get(FREE_MODELS_CACHE_KEY))[FREE_MODELS_CACHE_KEY];
+    cached = (await chrome.storage.local.get(FREE_MODELS_CACHE_KEY))[FREE_MODELS_CACHE_KEY];
     if (cached && cached.ts && (Date.now() - cached.ts) < FREE_MODELS_TTL_MS &&
         Array.isArray(cached.models) && cached.models.length) {
       return cached.models;
@@ -582,20 +962,23 @@ async function getFreeModelChain() {
   } catch (e) { /* fall through to a live refresh */ }
   // A news page fires many teasers at once — share one in-flight refresh between them.
   if (!freeChainPromise) {
-    freeChainPromise = refreshFreeModelChain().finally(() => { freeChainPromise = null; });
+    freeChainPromise = refreshFreeModelChain(cached && cached.models).finally(() => { freeChainPromise = null; });
   }
   return freeChainPromise;
 }
 
-async function refreshFreeModelChain() {
+// Re-try a failed discovery after this long (not on every LLM call during an outage).
+const FREE_MODELS_RETRY_MS = 30 * 60 * 1000;
+
+async function refreshFreeModelChain(staleModels) {
   try {
     const catalogue = await fetchModelCatalogue();
-    const live = filterFreeModels(catalogue);                     // [{ id, context_length }, ...]
+    const live = filterFreeModels(catalogue);                     // catalogue entries
     const liveIds = new Set(live.map(m => m.id));
     const curated = FREE_MODEL_CHAIN.filter(id => liveIds.has(id));
     const extras = live
       .filter(m => !FREE_MODEL_CHAIN.includes(m.id))
-      .filter(m => !/coder/i.test(m.id))                          // skip code-specialist models (poor Danish prose)
+      .filter(isGeneralTextModel)
       .sort((a, b) => (b.context_length || 0) - (a.context_length || 0))
       .slice(0, 6)
       .map(m => m.id);
@@ -605,9 +988,22 @@ async function refreshFreeModelChain() {
     console.log(`unb8: free-model chain refreshed (${finalChain.length}) — ${finalChain.join(', ')}`);
     return finalChain;
   } catch (e) {
-    console.warn('unb8: free-model discovery failed, using curated list —', e.message);
-    return FREE_MODEL_CHAIN;
+    // Keep the last known live chain if there is one (fresher than the static list),
+    // and store it with a timestamp that makes the next attempt due in 30 minutes —
+    // in storage, because the Chrome service worker forgets module state.
+    const fallback = (Array.isArray(staleModels) && staleModels.length) ? staleModels : FREE_MODEL_CHAIN;
+    console.warn('unb8: free-model discovery failed, keeping the previous chain —', e.message);
+    await setCached(FREE_MODELS_CACHE_KEY, { ts: Date.now() - FREE_MODELS_TTL_MS + FREE_MODELS_RETRY_MS, models: fallback });
+    return fallback;
   }
+}
+
+// Extras must be general-purpose writers: skip code specialists (poor Danish prose) and
+// guardrail/moderation classifiers (they answer with a verdict, not a headline). Ids are
+// filtered broadly; descriptions narrowly, since general models list coding as a skill.
+function isGeneralTextModel(m) {
+  return !/cod(e|er)|safety|guard|moderat/i.test(m.id) &&
+    !/coding agent|agentic coding model|guardrail|content safety|moderation model/i.test(m.description || '');
 }
 
 // Fetch OpenRouter's full model catalogue (public, CORS-open, no key or host permission).
@@ -636,8 +1032,9 @@ function filterFreeModels(list) {
 
 // Try the selected model first (or the whole free chain when set to 'auto'),
 // falling back through the remaining free models on retryable failures.
-async function callOpenRouterWithFallback(prompt, { maxTokensFree, maxTokensPaid }) {
-  const settings = await chrome.storage.local.get(['openRouterApiKey', 'selectedModel']);
+// `ignoreFreeBlock` (Test Connection) tries the free models despite a stored block.
+async function callOpenRouterWithFallback(prompt, { maxTokensFree, maxTokensPaid, ignoreFreeBlock = false }) {
+  const settings = await chrome.storage.local.get(['openRouterApiKey', 'selectedModel', FREE_BLOCK_KEY]);
   const apiKey = settings.openRouterApiKey;
   if (!apiKey) {
     return { success: false, error: 'No API Key configured' };
@@ -651,24 +1048,39 @@ async function callOpenRouterWithFallback(prompt, { maxTokensFree, maxTokensPaid
     ? freeChain
     : [selected, ...freeChain.filter(m => m !== selected)];
 
-  let lastError = 'No models attempted';
+  const storedBlock = (settings[FREE_BLOCK_KEY] && settings[FREE_BLOCK_KEY].until) || 0;
+  let freeBlockedUntil = (!ignoreFreeBlock && storedBlock > Date.now()) ? storedBlock : 0;
+  let lastError = freeBlockedUntil ? freeTierBlockedMessage(freeBlockedUntil) : 'No models attempted';
   for (const model of chain) {
-    const maxTokens = model.endsWith(':free') ? maxTokensFree : maxTokensPaid;
+    const isFree = model.endsWith(':free');
+    if (isFree && freeBlockedUntil) continue; // the account's free tier is used up
+    const maxTokens = isFree ? maxTokensFree : maxTokensPaid;
     // Prefer minimal reasoning. If the model burns its whole token budget thinking
-    // and comes back empty / length-truncated, retry it ONCE with reasoning fully
-    // off (frees the entire budget for the answer) before moving to the next model —
-    // so reasoning stays on where it works and is auto-disabled only where it breaks.
+    // and comes back empty / length-truncated, retry it ONCE before moving to the next
+    // model. A free model retries with reasoning fully off (frees the entire budget for
+    // the answer). A paid one keeps 'low' and gets the free-size budget instead: some
+    // paid models can't turn reasoning off (the '~google/gemini-flash-latest' alias
+    // resolves to a model with mandatory reasoning), and the first attempt is billed.
     let result = await tryModel(apiKey, model, prompt, maxTokens, { effort: 'low' });
     if (!result.success && result.retryReasoningOff) {
-      console.warn(`unb8: ${model} failed with reasoning (${result.error}); retrying with reasoning off`);
-      result = await tryModel(apiKey, model, prompt, maxTokens, { enabled: false });
+      console.warn(`unb8: ${model} failed with reasoning (${result.error}); retrying ${isFree ? 'with reasoning off' : 'with a larger budget'}`);
+      result = isFree
+        ? await tryModel(apiKey, model, prompt, maxTokens, { enabled: false })
+        : await tryModel(apiKey, model, prompt, maxTokensFree, { effort: 'low' });
     }
     if (result.success) {
+      if (isFree && storedBlock) chrome.storage.local.remove(FREE_BLOCK_KEY); // the tier works again
       return { success: true, content: result.content, model };
     }
     lastError = `${model}: ${result.error}`;
     console.warn(`unb8: model failed, ${result.fatal ? 'aborting' : 'trying next'} — ${lastError}`);
     if (result.fatal) break; // e.g. invalid API key — no point trying other models
+    if (isFree && result.freeBlockedUntil) {
+      // Every other free model would fail the same way: skip them, and remember it.
+      freeBlockedUntil = result.freeBlockedUntil;
+      await chrome.storage.local.set({ [FREE_BLOCK_KEY]: { until: freeBlockedUntil } });
+      console.warn(`unb8: ${freeTierBlockedMessage(freeBlockedUntil)}`);
+    }
   }
   return { success: false, error: lastError };
 }
@@ -686,7 +1098,7 @@ async function tryModel(apiKey, model, prompt, maxTokens, reasoning) {
       // Reasoning level is chosen by the caller ({ effort: 'low' } normally, or
       // { enabled: false } on the retry). Reasoning tokens count against max_tokens,
       // so keeping it minimal stops a reasoning model (paid Gemini, or the free
-      // Nemotron / GPT-OSS in the chain) from spending its whole budget thinking
+      // Nemotron in the chain) from spending its whole budget thinking
       // and returning empty. Ignored by non-reasoning models (e.g. Gemma).
       reasoning: reasoning,
       // Route to the highest-throughput provider available for this model (speed).
@@ -708,8 +1120,14 @@ async function tryModel(apiKey, model, prompt, maxTokens, reasoning) {
 
     if (!response.ok) {
       // 401 = bad key: fatal. 402 (credits), 404 (model gone), 429 (rate limit),
-      // 5xx (provider down) are all worth a fallback to the next model.
-      return { success: false, error: `HTTP ${response.status} - ${response.body.substring(0, 300)}`, fatal: response.status === 401 };
+      // 5xx (provider down) are all worth a fallback to the next model — except when a
+      // free model reports the account-wide free tier as blocked (freeTierBlockFrom).
+      return {
+        success: false,
+        error: `HTTP ${response.status} - ${response.body.substring(0, 300)}`,
+        fatal: response.status === 401,
+        freeBlockedUntil: model.endsWith(':free') ? freeTierBlockFrom(response.status, response.body) : null
+      };
     }
 
     const data = JSON.parse(response.body);

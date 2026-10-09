@@ -17,9 +17,9 @@ Chrome-only key.
 **Chrome / Chromium / Edge**
 1. `chrome://extensions/` → enable **Developer mode**
 2. **Load unpacked** → select the `unb8/` folder
-3. After editing `background.js` / `parser.js` / `offscreen.js`: click **reload**
-   on the extension card. After editing `content.js`: reload the card **and** the
-   news-site tab.
+3. After editing `background.js` / `offscreen.js`: click **reload** on the extension
+   card. After editing `content.js` or `parser.js` (parser.js is also injected as a
+   content script): reload the card **and** the news-site tab.
 
 **Firefox** (temporary — removed when Firefox restarts)
 1. `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on**

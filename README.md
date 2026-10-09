@@ -4,16 +4,16 @@
 
 ## Features
 *   **AI-Powered:** Reads the article content in the background and generates a non-clickbait title.
-*   **Free by default:** Uses free OpenRouter models (Gemma 4, Nemotron 3, GPT-OSS) with automatic fallback — if one model is rate-limited or down, the next one is tried.
+*   **Free by default:** Uses free OpenRouter models (Gemma 4, Nemotron 3 and others, discovered daily) with automatic fallback — if one model is rate-limited or down, the next one is tried.
 *   **Token-saving by default:** Headlines are rewritten as you scroll to them, not the whole page at once (toggle off to process everything on load).
-*   **Local Caching:** Remembers your generated titles for 2 days.
+*   **Local Caching:** Remembers your generated titles for up to 2 days, and re-checks the article behind them (no AI call) so a developing story gets a fresh headline when it is updated.
 *   **Your data:** You bring your own API key. The site data goes directly from your browser to the AI provider (OpenRouter).
 *   **Toggle per headline:** Click the 🎣 icon to switch between the original clickbait and the factual headline (or the original/rewritten article).
 *   **Clean this page (experimental):** De-clickbaits headlines on any site — works *sometimes*.
 
 ## Supported sites
 
-*   **dr.dk** — the primary target, and where unb8 gets its attention: the front page, `/nyheder`, `/nyheder/seneste` (including the inline "Kort nyt" items), category pages, theme pages (e.g. `/nyheder/udland/tema/krigen-i-ukraine`), sport, music and feature sections, and article pages (with the optional full-article rewrite). Teasers for DR's swipeable "stories" are rewritten too, based on the story's slide text.
+*   **dr.dk** — the primary target, and where unb8 gets its attention: the front page, `/nyheder`, `/nyheder/seneste` (including the inline "Kort nyt" items), category pages, theme pages (e.g. `/nyheder/udland/tema/krigen-i-ukraine`), sport, music and feature sections, and article pages (with the optional full-article rewrite). Teasers for DR's swipeable "stories" are rewritten too, based on the story's slide text, and front-page teasers for a live-blog post are based on that post.
 *   **bt.dk** and **ekstrabladet.dk** — secondary: teaser headlines and article pages work, maintained on a best-effort basis.
 
 ## Installation
@@ -62,7 +62,7 @@ unb8 reads only pages already served to your browser — it never bypasses paywa
 *   `manifest.json`: Extension configuration (MV3).
 *   `background.js`: Service worker — caching, article fetching, OpenRouter calls with free-model fallback chain.
 *   `content.js`: Injected script — finds teaser headlines (and article pages) and updates the DOM.
-*   `parser.js`: Shared HTML→text extraction — used inline on Firefox and via the offscreen document on Chrome.
+*   `parser.js`: Shared HTML→text extraction — used inline on Firefox, via the offscreen document on Chrome, and by `content.js` (article edit stamps).
 *   `offscreen.html` / `offscreen.js`: Chrome-only hidden document for HTML parsing (its service worker has no DOMParser); Firefox parses inline in its background event page.
 *   `popup.html` / `popup.js`: Settings UI (enable/disable, article-rewrite, and lazy-load toggles; free/paid token meter).
 *   `onboarding.html` / `onboarding.js`: First-run setup guide.

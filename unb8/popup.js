@@ -168,6 +168,10 @@ document.addEventListener('DOMContentLoaded', () => {
       testButton.disabled = false;
       if (chrome.runtime.lastError || !response) {
         showStatus('Failed: could not reach the background worker. Try reloading the extension.', 'error');
+      } else if (response.success && response.selected && response.selected !== 'auto' && response.model !== response.selected) {
+        // The fallback chain hides a chosen model that can't answer (dead id, no credits):
+        // say so instead of reporting a plain success.
+        showStatus(`Connection works, but your chosen model (${response.selected}) didn't answer — replied via ${response.model} instead. It may be unavailable, out of tokens while reasoning, or your OpenRouter credits may be low.`, 'error');
       } else if (response.success) {
         showStatus(`Connection works! Replied via ${response.model}.`, 'success');
       } else if (response.keyValid) {
