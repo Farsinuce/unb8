@@ -215,8 +215,12 @@ async function init() {
     if (changes.hideTopicsEnabled || changes.hideTopics) {
       if (changes.hideTopicsEnabled) hideState.enabled = changes.hideTopicsEnabled.newValue;
       if (changes.hideTopics) hideState.topics = changes.hideTopics.newValue;
+      const wasActive = settings.hideTopics;
       settings.hideTopics = hideTopicsActive(hideState.enabled, hideState.topics);
-      if (settings.enabled) {
+      // Only when hiding switches on/off, or its subjects change while it is on: switching
+      // the toggle on before any topic is typed must not rebuild the whole page.
+      const relevant = wasActive !== settings.hideTopics || (settings.hideTopics && changes.hideTopics);
+      if (settings.enabled && relevant) {
         // Re-ask for every story — the same clean rebuild as a lazy-load switch. Cached
         // headlines and decisions return at once; new subjects get new decisions, and
         // stories that were hidden (and so never got a headline) get one when shown again.

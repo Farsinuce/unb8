@@ -413,7 +413,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   // Inline "Kort nyt" in condense mode: hidden or not, before the rewrite is asked for.
   if (request.action === 'decideHide') {
     (async () => {
-      const topics = await getHideTopics();
+      const { extensionEnabled } = await chrome.storage.local.get('extensionEnabled');
+      const topics = extensionEnabled === false ? null : await getHideTopics();
       if (!topics) return { hide: false };
       return decideHide(request.url, request.text, request.headline, topics).then(d => ({ hide: d.hide }));
     })().catch(() => ({ hide: false })).then(sendResponse);
@@ -532,8 +533,9 @@ async function decideHide(url, providedText, headline, topics) {
 
   let value = null;
   let decidedBy = null;
+  const dmIsDecision = dm !== 'same' && await isDecisionModel(dm);
   // A decision model answers on the Decisions API with P(yes)...
-  if (dm !== 'same' && await isDecisionModel(dm)) {
+  if (dmIsDecision) {
     const r = await callDecisionModel(dm, buildTopicEvidence(evidence), topicQuestion(topics));
     if (r.success) {
       value = r.probability >= HIDE_THRESHOLD;
@@ -545,7 +547,7 @@ async function decideHide(url, providedText, headline, topics) {
   // ...anything else (or a failed decision model) is asked yes/no by chat: a chat model
   // picked as decision model, else the AI model, then the free chain.
   if (value === null) {
-    const chatModel = (dm !== 'same' && !(await isDecisionModel(dm))) ? dm : null;
+    const chatModel = (dm !== 'same' && !dmIsDecision) ? dm : null;
     const result = await callOpenRouterWithFallback(buildTopicPrompt(evidence), { model: chatModel, maxTokensFree: 300, maxTokensPaid: 50 });
     if (!result.success) return { hide: false, article };
     const answer = result.content.trim().replace(/^[^a-zæøå]+/i, '').toLowerCase();
@@ -559,17 +561,27 @@ async function decideHide(url, providedText, headline, topics) {
 }
 
 // Is this id a decision model (Decisions API only)? From the compact catalogue; unknown
-// ids count as chat models.
+// ids count as chat models. Without a catalogue (offline, OpenRouter down) the popup's
+// decision presets still count, so the default decider isn't sent to chat completions.
+const KNOWN_DECISION_MODELS = [
+  'perplexity/pplx-decider-v1.2', 'microsoft/microsoft-decision-1.1', 'google/gemini-decision-1',
+  'typesafe/jev-1.14', 'perplexity/pplx-decider-v1.3:free'
+];
 async function isDecisionModel(model) {
   const info = await getModelInfo(model);
+  if (info && info.error) return KNOWN_DECISION_MODELS.includes(model);
   return !!(info && info.found && info.kind === 'decision');
 }
 
 // One yes/no ("noul") question on the Decisions API. { success, probability } or
 // { success: false, error }. Usage is counted like a chat call's.
 async function callDecisionModel(model, state, instructions) {
-  const { openRouterApiKey } = await chrome.storage.local.get('openRouterApiKey');
+  const stored = await chrome.storage.local.get(['openRouterApiKey', FREE_BLOCK_KEY]);
+  const openRouterApiKey = stored.openRouterApiKey;
   if (!openRouterApiKey) return { success: false, error: 'No API Key configured' };
+  const isFree = model.endsWith(':free');
+  const blockedUntil = (stored[FREE_BLOCK_KEY] && stored[FREE_BLOCK_KEY].until) || 0;
+  if (isFree && blockedUntil > Date.now()) return { success: false, error: freeTierBlockedMessage(blockedUntil) };
   try {
     const res = await fetchWithTimeout(DECISIONS_URL, 20000, {
       method: 'POST',
@@ -594,10 +606,15 @@ async function callDecisionModel(model, state, instructions) {
         }
       })
     });
-    if (!res.ok) return { success: false, error: `HTTP ${res.status} - ${res.body.substring(0, 200)}` };
+    if (!res.ok) {
+      // The account-wide free quota is shared with the chat models: remember it like they do.
+      const until = isFree ? freeTierBlockFrom(res.status, res.body) : null;
+      if (until) await chrome.storage.local.set({ [FREE_BLOCK_KEY]: { until } });
+      return { success: false, error: `HTTP ${res.status} - ${res.body.substring(0, 200)}` };
+    }
     const data = JSON.parse(res.body);
     if (data.usage) {
-      recordUsage({ prompt_tokens: data.usage.input_tokens || 0, completion_tokens: data.usage.output_tokens || 0 }, model.endsWith(':free'));
+      recordUsage({ prompt_tokens: data.usage.input_tokens || 0, completion_tokens: data.usage.output_tokens || 0 }, isFree);
     }
     const answer = data.answers && data.answers.hide;
     if (!answer || answer.type !== 'noul' || typeof answer.noul !== 'number') {
@@ -1232,7 +1249,9 @@ const FREE_MODELS_RETRY_MS = 30 * 60 * 1000;
 async function refreshFreeModelChain(staleModels) {
   try {
     const catalogue = await fetchModelCatalogue();
-    await refreshCompactCatalogue(catalogue); // the popup's model info rides on the same fetch
+    // The popup's model info rides on the same fetch; the decision-model list it also needs
+    // is fetched alongside without holding up the first headline of the day.
+    refreshCompactCatalogue(catalogue).catch(() => {});
     const live = filterFreeModels(catalogue);                     // catalogue entries
     const liveIds = new Set(live.map(m => m.id));
     const curated = FREE_MODEL_CHAIN.filter(id => liveIds.has(id));
