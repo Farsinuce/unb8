@@ -21,16 +21,19 @@
     { value: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (free)', group: 'Free — slower, daily limits' }
   ];
 
-  // Hide topics' decision model: it only answers yes/no to "is this story about one of
-  // these subjects?" from a few hundred characters, so small fast models do. 'same' = the
-  // AI model above. (December 2026: OpenRouter lists no dedicated "decision" models; any
-  // that appear can be pasted in as a custom id.)
-  const DEFAULT_DECISION_MODEL = 'same';
+  // Hide topics' decision model: it only answers "is this story mainly about one of these
+  // subjects?" from a few hundred characters. OpenRouter's decision models do exactly that
+  // on their own endpoint (background.js callDecisionModel), for a fraction of a chat call;
+  // 'same' asks the AI model above instead. Ids checked December 2026 against
+  // /api/v1/models?output_modalities=decisions. Keep the default in step with background.js.
+  const DEFAULT_DECISION_MODEL = 'perplexity/pplx-decider-v1.2';
   const DECISION_OPTIONS = [
-    { value: 'same', label: 'Same as AI model', group: null },
-    { value: 'nvidia/nemotron-3.5-lightning', label: 'Nemotron 3.5 Lightning', group: 'Paid — small and fast' },
-    { value: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', group: 'Paid — small and fast' },
-    { value: 'nvidia/nemotron-3.5-lightning:free', label: 'Nemotron 3.5 Lightning (free)', group: 'Free — slower, daily limits' }
+    { value: 'perplexity/pplx-decider-v1.2', label: 'Perplexity Decider V1.2', group: 'Decision models — paid' },
+    { value: 'microsoft/microsoft-decision-1.1', label: 'Microsoft Decision 1.1', group: 'Decision models — paid' },
+    { value: 'google/gemini-decision-1', label: 'Gemini Decision 1', group: 'Decision models — paid' },
+    { value: 'typesafe/jev-1.14', label: 'TypeSafe Jev 1.14', group: 'Decision models — paid' },
+    { value: 'perplexity/pplx-decider-v1.3:free', label: 'Perplexity Decider V1.3 (free)', group: 'Decision models — free' },
+    { value: 'same', label: 'Same as AI model', group: 'Chat model' }
   ];
 
   // Accept what people actually copy: a bare id, or the model page URL from the

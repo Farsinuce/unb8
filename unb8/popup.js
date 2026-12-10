@@ -28,13 +28,16 @@ document.addEventListener('DOMContentLoaded', () => {
   let keyFreeTier = null; // true when the key's account has never bought credits
 
   // --- Status line -----------------------------------------------------------
+  // A floating toast: success fades after 4 s, warnings/errors after 9 s, a "loading"
+  // one stays until the next message; a click dismisses any of them.
   let statusTimer = null;
   function showStatus(message, type) {
     clearTimeout(statusTimer);
     statusDiv.textContent = message;
     statusDiv.className = type;
-    if (type === 'success') statusTimer = setTimeout(() => { statusDiv.className = ''; }, 4000);
+    if (type !== 'loading') statusTimer = setTimeout(() => { statusDiv.className = ''; }, type === 'success' ? 4000 : 9000);
   }
+  statusDiv.addEventListener('click', () => { clearTimeout(statusTimer); statusDiv.className = ''; });
 
   // --- Which site is this? -----------------------------------------------------
   function siteOf(url) {
@@ -87,7 +90,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const parts = [];
     if (paid > 0) parts.push(`${formatTokens(paid)} paid`);
     if (free > 0) parts.push(`${formatTokens(free)} free`);
-    usageEl.textContent = parts.length ? `Tokens used: ${parts.join(' · ')}` : 'No AI usage yet';
+    usageEl.textContent = parts.length ? `${parts.join(' · ')} tokens` : '';
     const pIn = usage.paidPrompt || 0, pOut = usage.paidCompletion || 0;
     usageEl.title = 'OpenRouter tokens since install, on every tab, including automatic retries.' +
       (pIn + pOut > 0 ? ` Paid: ${formatTokens(pIn)} prompt + ${formatTokens(pOut)} completion.` : '') +
@@ -107,7 +110,9 @@ document.addEventListener('DOMContentLoaded', () => {
     return '$' + (v >= 10 ? v.toFixed(0) : v >= 0.1 ? v.toFixed(2) : v.toFixed(3));
   }
 
-  function createPicker({ select, custom, info, storageKey, options, sameText }) {
+  // allowDecision: a decision model can only answer yes/no questions, so only the
+  // decision picker accepts one; the AI model must be a chat model that writes headlines.
+  function createPicker({ select, custom, info, storageKey, options, sameText, allowDecision }) {
     M.populate(select, options);
     let seq = 0;
     let customTimer = null;
@@ -134,9 +139,11 @@ document.addEventListener('DOMContentLoaded', () => {
           return;
         }
         const free = /:free$/i.test(model) || (r.prompt === 0 && r.completion === 0);
+        const decision = r.kind === 'decision';
         let text;
-        if (free) text = 'Free · slower, with daily limits';
+        if (free) text = decision ? 'Free decision model · daily limits' : 'Free · slower, with daily limits';
         else if (r.prompt < 0 || r.completion < 0) text = 'Price set per request by OpenRouter';
+        else if (decision) text = `${perMillion(r.prompt)} per 1M tokens read`;
         else text = `${perMillion(r.prompt)} in · ${perMillion(r.completion)} out per 1M tokens`;
         if (isCustom) text = `${r.name} · ${text}`;
         info.append(text + ' · ');
@@ -188,6 +195,11 @@ document.addEventListener('DOMContentLoaded', () => {
           info.textContent = 'Not found on OpenRouter — check the id.';
           return;
         }
+        if (!allowDecision && r && r.kind === 'decision') {
+          info.className = 'hint err';
+          info.textContent = 'That is a decision model: it can only answer yes/no, not write headlines. Pick it under Hide topics.';
+          return;
+        }
         if (custom.value.trim() !== id) custom.value = id; // a link became its id
         if (M.isCurated(id, options)) show(id);
         save(id);
@@ -225,24 +237,30 @@ document.addEventListener('DOMContentLoaded', () => {
   const decisionPicker = createPicker({
     select: $('decisionModel'), custom: $('decisionCustom'), info: $('decisionInfo'),
     storageKey: 'decisionModel', options: M.DECISION_OPTIONS,
-    sameText: ''
+    sameText: 'Asks the AI model above — slower and pricier than a decision model.',
+    allowDecision: true
   });
 
   // --- Article text per headline ------------------------------------------------------
   // Applies to headlines of stories in lists. A condensed article is always read in full
-  // (cutting it would drop its ending), so say so while Condense is on.
+  // (cutting it would drop its ending), so the hint says so while Condense is on. One line
+  // each: the popup must stay under Chrome's 600 px.
   const LENGTH_HINTS = {
-    2000: 'Headlines read max 2,000 characters (~300 words) · cheapest',
-    5000: 'Headlines read max 5,000 characters (~750 words)',
-    0: 'Headlines read the whole article · most tokens'
+    2000: 'Max 2,000 characters (~300 words) per headline · cheapest',
+    5000: 'Max 5,000 characters (~750 words) per headline',
+    0: 'The whole article per headline · most tokens'
+  };
+  const LENGTH_HINTS_CONDENSE = {
+    2000: 'Headlines max 2,000 chars · condensing reads all',
+    5000: 'Headlines max 5,000 chars · condensing reads all',
+    0: 'Headlines and condensing read the whole article'
   };
   const lengthRadios = document.querySelectorAll('input[name="articleChars"]');
   let lengthValue = 5000;
   function showLength(value) {
     lengthValue = value;
     lengthRadios.forEach(r => { r.checked = Number(r.value) === value; });
-    $('lengthInfo').textContent = (LENGTH_HINTS[value] || '') +
-      (rewriteToggle.checked && value !== 0 ? '. Condensing always reads the whole article.' : '');
+    $('lengthInfo').textContent = (rewriteToggle.checked ? LENGTH_HINTS_CONDENSE : LENGTH_HINTS)[value] || '';
   }
   lengthRadios.forEach(r => r.addEventListener('change', () => {
     const value = Number(r.value);

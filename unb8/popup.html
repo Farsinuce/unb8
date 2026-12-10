@@ -75,13 +75,20 @@
     }
     .segmented input:checked + span { background: var(--card); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15); }
     .segmented input:focus-visible + span { box-shadow: 0 0 0 3px var(--accent-soft); }
-    .usage { margin: 0; font-size: 12px; color: var(--muted); text-align: center; cursor: help; }
-
     details.more { background: var(--card); border: 1px solid var(--border); border-radius: 10px; }
-    details.more summary { padding: 10px 12px; cursor: pointer; font-weight: 600; list-style: none; }
+    details.more summary {
+      display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+      cursor: pointer; font-weight: 600; list-style: none;
+    }
     details.more summary::-webkit-details-marker { display: none; }
-    details.more summary::after { content: "▸"; float: right; color: var(--muted); }
+    details.more summary::after { content: "▸"; color: var(--muted); }
     details.more[open] summary::after { content: "▾"; }
+    /* Token count, in the "More settings" row so it costs no extra line */
+    .usage { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--muted); cursor: help; }
+
+    /* Status messages float over the bottom edge instead of pushing the popup taller
+       (Chrome caps a popup at 600 px and scrolls the rest). */
+    #status { position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 10; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25); }
     .more-body { padding: 0 12px 12px; display: flex; flex-direction: column; gap: 10px; }
     .more-body .row { padding: 0; }
     .buttons { display: flex; gap: 8px; }
@@ -172,10 +179,8 @@
       <p class="hint" id="lengthInfo"></p>
     </section>
 
-    <p class="usage" id="usage"></p>
-
     <details class="more" id="more">
-      <summary>More settings</summary>
+      <summary><span>More settings</span><span class="usage" id="usage"></span></summary>
       <div class="more-body">
         <div class="row">
           <div class="row-text">

@@ -43,6 +43,15 @@ const DEFAULT_ARTICLE_CHARS = 5000;
 const FULL_ARTICLE_MAX_CHARS = 20000;
 // The hide decision reads only the start of an article: the lead says what it is about.
 const DECISION_LEAD_CHARS = 600;
+// Hide topics' default decision model (keep in step with models.js). Decision models
+// are a separate kind on OpenRouter: they answer typed questions on POST
+// /api/alpha/decisions (not chat completions) with a probability, cost a fraction of a
+// chat call and need no output tokens. Verified December 2026: CORS-open
+// (Access-Control-Allow-Origin: *), listed by /api/v1/models?output_modalities=decisions.
+const DEFAULT_DECISION_MODEL = 'perplexity/pplx-decider-v1.2';
+const DECISIONS_URL = 'https://openrouter.ai/api/alpha/decisions';
+// Hide only when the decision model is fairly sure: a borderline story stays visible.
+const HIDE_THRESHOLD = 0.6;
 const CACHE_TTL_MS = 2 * 24 * 60 * 60 * 1000; // 2 days
 
 // A cached headline is only as good as the article it was generated from, and breaking
@@ -120,7 +129,7 @@ chrome.runtime.onInstalled.addListener((details) => {
   });
   // v1.2.7–1.2.8 cached a per-model price map for a paid-cost ESTIMATE the popup no
   // longer shows (dropped in 1.2.9 — see addUsage). Remove the stale key.
-  chrome.storage.local.remove('unbait_model_pricing_v1');
+  chrome.storage.local.remove(['unbait_model_pricing_v1', 'unbait_model_catalogue_v1']);
   // One-time migration: v1.2.7–1.2.10 offered the "newest Gemini Flash" alias as
   // 'google/gemini-flash-latest' and migrated stored selections to it, but OpenRouter
   // only knows the '~'-prefixed router alias (the bare id is absent from /api/v1/models
@@ -517,18 +526,87 @@ async function decideHide(url, providedText, headline, topics) {
     article = await fetchArticle(url, { headline });
     if (!article.error) lead = article.text;
   }
+  const evidence = { title: cachedTitle && cachedTitle.title, headline, url, lead: lead.slice(0, DECISION_LEAD_CHARS), topics };
   const { decisionModel } = await chrome.storage.local.get('decisionModel');
-  const result = await callOpenRouterWithFallback(
-    buildTopicPrompt({ title: cachedTitle && cachedTitle.title, headline, url, lead: lead.slice(0, DECISION_LEAD_CHARS), topics }),
-    { model: (decisionModel && decisionModel !== 'same') ? decisionModel : null, maxTokensFree: 300, maxTokensPaid: 50 }
-  );
-  if (!result.success) return { hide: false, article };
-  const answer = result.content.trim().replace(/^[^a-zæøå]+/i, '').toLowerCase();
-  const value = /^(yes|ja)\b/.test(answer) ? true : /^(no|nej)\b/.test(answer) ? false : null;
-  if (value === null) return { hide: false, article };
+  const dm = decisionModel || DEFAULT_DECISION_MODEL;
+
+  let value = null;
+  let decidedBy = null;
+  // A decision model answers on the Decisions API with P(yes)...
+  if (dm !== 'same' && await isDecisionModel(dm)) {
+    const r = await callDecisionModel(dm, buildTopicEvidence(evidence), topicQuestion(topics));
+    if (r.success) {
+      value = r.probability >= HIDE_THRESHOLD;
+      decidedBy = `${dm}, p=${r.probability.toFixed(2)}`;
+    } else {
+      console.warn(`unb8: decision model ${dm} failed (${r.error}); asking the AI model instead`);
+    }
+  }
+  // ...anything else (or a failed decision model) is asked yes/no by chat: a chat model
+  // picked as decision model, else the AI model, then the free chain.
+  if (value === null) {
+    const chatModel = (dm !== 'same' && !(await isDecisionModel(dm))) ? dm : null;
+    const result = await callOpenRouterWithFallback(buildTopicPrompt(evidence), { model: chatModel, maxTokensFree: 300, maxTokensPaid: 50 });
+    if (!result.success) return { hide: false, article };
+    const answer = result.content.trim().replace(/^[^a-zæøå]+/i, '').toLowerCase();
+    value = /^(yes|ja)\b/.test(answer) ? true : /^(no|nej)\b/.test(answer) ? false : null;
+    if (value === null) return { hide: false, article };
+    decidedBy = result.model;
+  }
   await setCached(decisionKey, { key, value, ts: Date.now() });
-  console.log(`unb8: ${value ? 'hiding' : 'keeping'} ${url} (decided by ${result.model})`);
+  console.log(`unb8: ${value ? 'hiding' : 'keeping'} ${url} (decided by ${decidedBy})`);
   return { hide: value, article };
+}
+
+// Is this id a decision model (Decisions API only)? From the compact catalogue; unknown
+// ids count as chat models.
+async function isDecisionModel(model) {
+  const info = await getModelInfo(model);
+  return !!(info && info.found && info.kind === 'decision');
+}
+
+// One yes/no ("noul") question on the Decisions API. { success, probability } or
+// { success: false, error }. Usage is counted like a chat call's.
+async function callDecisionModel(model, state, instructions) {
+  const { openRouterApiKey } = await chrome.storage.local.get('openRouterApiKey');
+  if (!openRouterApiKey) return { success: false, error: 'No API Key configured' };
+  try {
+    const res = await fetchWithTimeout(DECISIONS_URL, 20000, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${openRouterApiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': 'https://github.com/Farsinuce/unb8',
+        'X-Title': 'unb8'
+      },
+      body: JSON.stringify({
+        model,
+        state,
+        questions: {
+          hide: {
+            type: 'noul',
+            instructions,
+            criteria: {
+              true: "The story's main subject is one of the listed subjects.",
+              false: 'The story is mainly about something else, or mentions a listed subject only in passing.'
+            }
+          }
+        }
+      })
+    });
+    if (!res.ok) return { success: false, error: `HTTP ${res.status} - ${res.body.substring(0, 200)}` };
+    const data = JSON.parse(res.body);
+    if (data.usage) {
+      recordUsage({ prompt_tokens: data.usage.input_tokens || 0, completion_tokens: data.usage.output_tokens || 0 }, model.endsWith(':free'));
+    }
+    const answer = data.answers && data.answers.hide;
+    if (!answer || answer.type !== 'noul' || typeof answer.noul !== 'number') {
+      return { success: false, error: answer && answer.type === 'refusal' ? 'The model declined to answer' : 'No yes/no answer in the reply' };
+    }
+    return { success: true, probability: answer.noul };
+  } catch (e) {
+    return { success: false, error: e.name === 'AbortError' ? 'Timed out' : e.message };
+  }
 }
 
 // `headline` is the headline as the page shows it (teasers and universal mode);
@@ -755,16 +833,26 @@ function trimArticleText(text, articleChars) {
 // (URL sections like /sporten/ are strong hints) and the article's lead.
 const SUBJECTS_HINT = 'Read each subject broadly and in any language (e.g. "sport" covers football, cycling and athletes; "kendte" covers celebrities and royals), but only answer yes when it is the story\'s main subject, not a passing mention.';
 
-function buildTopicPrompt({ title, headline, url, lead, topics }) {
+function buildTopicEvidence({ title, headline, url, lead }) {
   const lines = [];
   if (title) lines.push(`Factual headline: ${title}`);
   if (headline && headline !== title) lines.push(`Headline on the site: ${headline}`);
   if (/^https?:/i.test(url)) lines.push(`Link: ${url.split(/[?#]/)[0]}`);
   if (lead) lines.push(`Start of the article: ${lead.replace(/\s+/g, ' ').trim()}`);
-  return `Decide whether a news story is mainly about any of these subjects. ${SUBJECTS_HINT}
-Subjects: ${topicsList(topics)}
+  return lines.join('\n');
+}
 
-${lines.join('\n')}
+// The decision model's question (its `state` is buildTopicEvidence).
+function topicQuestion(topics) {
+  return `Is this news story mainly about any of these subjects: ${topicsList(topics)}? ${SUBJECTS_HINT}`;
+}
+
+// The same question for a chat model, which also needs the evidence and the answer format.
+function buildTopicPrompt(evidence) {
+  return `Decide whether a news story is mainly about any of these subjects. ${SUBJECTS_HINT}
+Subjects: ${topicsList(evidence.topics)}
+
+${buildTopicEvidence(evidence)}
 
 Answer with only "yes" or "no".`;
 }
@@ -1144,7 +1232,7 @@ const FREE_MODELS_RETRY_MS = 30 * 60 * 1000;
 async function refreshFreeModelChain(staleModels) {
   try {
     const catalogue = await fetchModelCatalogue();
-    await storeCompactCatalogue(catalogue); // the popup's model info rides on the same fetch
+    await refreshCompactCatalogue(catalogue); // the popup's model info rides on the same fetch
     const live = filterFreeModels(catalogue);                     // catalogue entries
     const liveIds = new Set(live.map(m => m.id));
     const curated = FREE_MODEL_CHAIN.filter(id => liveIds.has(id));
@@ -1178,9 +1266,12 @@ function isGeneralTextModel(m) {
     !/coding agent|agentic coding model|guardrail|content safety|moderation model/i.test(m.description || '');
 }
 
-// Fetch OpenRouter's full model catalogue (public, CORS-open, no key or host permission).
-async function fetchModelCatalogue() {
-  const res = await fetchWithTimeout('https://openrouter.ai/api/v1/models', 15000);
+// Fetch OpenRouter's model catalogue (public, CORS-open, no key or host permission). By
+// default it lists text-output models only; `outputModalities` 'decisions' lists the
+// decision models instead.
+async function fetchModelCatalogue(outputModalities) {
+  const url = 'https://openrouter.ai/api/v1/models' + (outputModalities ? `?output_modalities=${outputModalities}` : '');
+  const res = await fetchWithTimeout(url, 15000);
   if (!res.ok) throw new Error(`models list HTTP ${res.status}`);
   const list = JSON.parse(res.body).data;
   if (!Array.isArray(list)) throw new Error('unexpected /models payload');
@@ -1188,19 +1279,30 @@ async function fetchModelCatalogue() {
 }
 
 // ---- Model info for the popup ----------------------------------------------
-// The popup shows the chosen model's name and price, and checks a pasted custom id,
-// from a compact copy of the catalogue: { id: [name, $/prompt token, $/completion
-// token] } (~50 KB), refreshed daily together with the free chain.
-const MODEL_CATALOGUE_KEY = 'unbait_model_catalogue_v1';
+// The popup shows the chosen model's name and price, and checks a pasted custom id;
+// hide topics needs to know which ids are decision models. Both come from a compact copy
+// of the catalogue: { id: [name, $/prompt token, $/completion token, kind] } with kind 't'
+// (text) or 'd' (decision), ~50 KB, refreshed daily together with the free chain.
+const MODEL_CATALOGUE_KEY = 'unbait_model_catalogue_v2';
 let cataloguePromise = null;
 
-async function storeCompactCatalogue(list) {
+// `textList`: the text catalogue when the caller already fetched it. The decision list is
+// best effort: without it, decision models are simply unknown for a day.
+async function refreshCompactCatalogue(textList) {
+  const [text, decisions] = await Promise.all([
+    textList ? Promise.resolve(textList) : fetchModelCatalogue(),
+    fetchModelCatalogue('decisions').catch(() => [])
+  ]);
   const models = {};
-  for (const m of list) {
-    if (typeof m.id !== 'string') continue;
-    const p = m.pricing || {};
-    models[m.id] = [m.name || m.id, String(p.prompt ?? ''), String(p.completion ?? '')];
-  }
+  const add = (list, kind) => {
+    for (const m of list) {
+      if (typeof m.id !== 'string') continue;
+      const p = m.pricing || {};
+      models[m.id] = [m.name || m.id, String(p.prompt ?? ''), String(p.completion ?? ''), kind];
+    }
+  };
+  add(text, 't');
+  add(decisions, 'd');
   await setCached(MODEL_CATALOGUE_KEY, { ts: Date.now(), models });
   return models;
 }
@@ -1209,16 +1311,15 @@ async function getCompactCatalogue() {
   const cached = (await chrome.storage.local.get(MODEL_CATALOGUE_KEY))[MODEL_CATALOGUE_KEY];
   if (cached && cached.models && Date.now() - (cached.ts || 0) < FREE_MODELS_TTL_MS) return cached.models;
   if (!cataloguePromise) {
-    cataloguePromise = fetchModelCatalogue()
-      .then(storeCompactCatalogue)
+    cataloguePromise = refreshCompactCatalogue()
       .catch((e) => { if (cached && cached.models) return cached.models; throw e; })
       .finally(() => { cataloguePromise = null; });
   }
   return cataloguePromise;
 }
 
-// { found, id, name, prompt, completion } ($ per token; a negative price means the
-// router decides per request), { found: false }, or { error } when OpenRouter can't be
+// { found, id, name, prompt, completion, kind } ($ per token; a negative price means the
+// router decides per request; kind 'text' or 'decision'), { found: false }, or { error } when OpenRouter can't be
 // reached. A routing suffix (':nitro', ':floor'…) isn't a catalogue entry of its own, so
 // it is looked up as its base model — but never ':free', whose base is a paid model.
 async function getModelInfo(model) {
@@ -1230,7 +1331,7 @@ async function getModelInfo(model) {
     if (!models[matched] && /:[\w-]+$/.test(id) && !/:free$/i.test(id)) matched = id.replace(/:[\w-]+$/, '');
     const entry = models[matched];
     if (!entry) return { found: false };
-    return { found: true, id: matched, name: entry[0], prompt: Number(entry[1]), completion: Number(entry[2]) };
+    return { found: true, id: matched, name: entry[0], prompt: Number(entry[1]), completion: Number(entry[2]), kind: entry[3] === 'd' ? 'decision' : 'text' };
   } catch (e) {
     return { error: e.message };
   }
