@@ -8,7 +8,7 @@
 *   **Token-saving by default:** Headlines are rewritten as you scroll to them, not the whole page at once (toggle off to process everything on load).
 *   **Local Caching:** Remembers your generated titles for up to 2 days, and re-checks the article behind them (no AI call) so a developing story gets a fresh headline when it is updated.
 *   **Your data:** You bring your own API key. The site data goes directly from your browser to the AI provider (OpenRouter).
-*   **Hide topics:** Name subjects you skip ("sport", "kendte"…) and matching stories disappear from the page. An OpenRouter decision model (Perplexity Decider by default, about $0.000002 per story) judges each story first, so hidden stories never cost a headline.
+*   **Hide topics:** Name subjects you skip ("sport", "kendte"…) and matching stories are covered by a gray box the size of the story, so the page layout doesn't move (dr.dk's inline "Kort nyt" items shrink to a slim gray strip). The box shows the site's own headline in a softer gray and a **Vis** button that shows that one story. An OpenRouter decision model (Perplexity Decider by default, about $0.000002 per story) judges each story first, so hidden stories never cost a headline.
 *   **You set the token budget:** headlines are written from the first 2,000 or 5,000 characters of an article, or the whole thing.
 *   **Toggle per headline:** Click the 🎣 icon to switch between the original clickbait and the factual headline (or the original/rewritten article).
 *   **Clean this page (experimental):** De-clickbaits headlines on any site — works *sometimes*.

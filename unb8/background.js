@@ -187,6 +187,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
     // A free-tier block belongs to the account behind the old key.
     chrome.storage.local.remove(FREE_BLOCK_KEY);
   }
+  // Requests sent after a topic edit must not join ones judged against the old topics.
+  if (area === 'local' && (changes.hideTopics || changes.hideTopicsEnabled)) hideGen++;
 });
 
 // --- Lifetime token counter -------------------------------------------------
@@ -390,6 +392,7 @@ function hashString(s) {
 // appears in several teasers on one page).
 const pendingTitleRequests = new Map();
 const pendingRewriteRequests = new Map();
+let hideGen = 0; // bumped on every hide-topics change (see storage.onChanged)
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.target === 'offscreen') return; // offscreen.js handles these
@@ -428,13 +431,19 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'generateTitle') {
-    let pending = pendingTitleRequests.get(request.url);
+    // `classify`: the requester (a teaser or inline item) can hide the story, so a
+    // hide-topics decision is wanted even on a cache hit. Article pages never hide.
+    // Only requests that agree on it are joined: a classify request can end without a
+    // headline (hidden), which the open article page, or a story the user chose to see,
+    // still needs; and a request without it never decides, which a teaser does need.
+    // hideGen: nor do classify requests from before and after a topic edit.
+    const classify = request.classify === true;
+    const pendingKey = (classify ? `classify${hideGen} ` : '') + request.url;
+    let pending = pendingTitleRequests.get(pendingKey);
     if (!pending) {
-      // `classify`: the requester (a teaser or inline item) can hide the story, so a
-      // hide-topics decision is wanted even on a cache hit. Article pages never hide.
-      pending = handleGenerateTitle(request.url, request.text, request.source, request.headline, request.modifiedAt, request.classify === true)
-        .finally(() => pendingTitleRequests.delete(request.url));
-      pendingTitleRequests.set(request.url, pending);
+      pending = handleGenerateTitle(request.url, request.text, request.source, request.headline, request.modifiedAt, classify)
+        .finally(() => pendingTitleRequests.delete(pendingKey));
+      pendingTitleRequests.set(pendingKey, pending);
     }
     pending.then(sendResponse);
     return true; // Keep message channel open for async response

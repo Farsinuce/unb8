@@ -26,9 +26,6 @@ const SITE_CONFIG = {
     // Never use a bare 'a': cards contain duplicate/utility anchors (e.g. "Læs hele artiklen",
     // and .dre-teaser's aria-hidden image link a.dre-teaser-image__link).
     linkSelector: 'a.hydra-card-title, a.hydra-teaser-title, a.dre-teaser-title',
-    // A titled box of related teasers on the front page; hide topics hides the whole box
-    // once all of its stories are hidden (verified December 2026).
-    hideGroupSelector: '.hydra-front-page-teaser-group',
     // The "Seneste nyt" band's outer .hydra-teaser-title__text wraps the inner
     // .hydra-latest-news-item__title-text that carries DR's 2-line clamp: target the inner
     // one there (writing into the outer span would delete it and the band would grow).
@@ -127,8 +124,8 @@ const SITE_CONFIG = {
     // now video pages, kept because title + caption still make a useful headline. Also
     // accept LIVE blogs under /eblive/ (the user wants those de-clickbaited too). Podcasts,
     // off-site bold.dk links and /side9/ galleries (no text at all) stay rejected.
-    // .dre-item__text is only the text half of a teaser: hide its whole <article> so the
-    // image doesn't stay behind (see hideTargetFor).
+    // .dre-item__text is only the text half of a teaser: gray out its whole <article> so
+    // the image doesn't stay visible (see muteItem).
     hideClosest: 'article.dre-item',
     isArticleUrl: (u) => {
       if (!onDomain(u.hostname, 'ekstrabladet.dk')) return false;
@@ -172,12 +169,14 @@ let scanTimer = null;
 // content the user never reaches costs no tokens. Created in start(), torn down in stop().
 let lazyIO = null;
 const LAZY_IO_MARGIN = '300px'; // pre-zone: start a teaser's round-trip just before it's visible
-// With hide topics on, decide well ahead of the reader, so a story disappears before it
-// scrolls into view instead of under their eyes.
+// With hide topics on, decide well ahead of the reader, so a story is grayed out before
+// it scrolls into view instead of under their eyes.
 const LAZY_IO_MARGIN_HIDING = '1500px';
-// Elements hidden by hide topics (the outermost wrapper of a teaser, see hideTargetFor).
-const hiddenNodes = new Set();
-const HIDDEN_ATTR = 'data-unb8-hidden';
+// Hide topics covers a matched story with a gray box (see muteItem).
+const MUTED_ATTR = 'data-unb8-muted';
+// Request keys of stories the user uncovered with "Vis": they are not judged again on this
+// page, even when dr.dk re-renders the node. Cleared by stop(), so a settings change re-judges.
+const shownKeys = new Set();
 // Elements currently registered with lazyIO (below the fold, awaiting scroll). Tracked so
 // we can unobserve nodes dr.dk virtualizes away before they ever intersect (the observer
 // would otherwise pin them for the page's lifetime) and reject stale queued intersections.
@@ -209,6 +208,10 @@ async function init() {
   settings.lazyLoad = stored.lazyLoad !== false; // default: on (viewport-lazy dispatch)
   settings.hideTopics = hideTopicsActive(stored.hideTopicsEnabled, stored.hideTopics); // default: off
   let hideState = { enabled: stored.hideTopicsEnabled, topics: stored.hideTopics };
+  // Clicks on hide topics' gray boxes (a no-op anywhere else). auxclick: a middle click
+  // on a box must not open the story in a new tab either.
+  document.addEventListener('click', onMutedClick, true);
+  document.addEventListener('auxclick', onMutedClick, true);
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
@@ -296,13 +299,13 @@ function stop() {
     lazyIO = null;
   }
   observedNodes.clear();
+  shownKeys.clear();
   clearTimeout(scanTimer);
   articleEpoch++; // drop in-flight article/inline responses
   teaserEpoch++;  // ...and teaser responses
   revertInlineArticles();
   revertArticlePage();
-  revertAllTeasers();
-  unhideAll();
+  revertAllTeasers(); // also removes the gray boxes
   console.log('unb8: Disabled, original headlines restored');
 }
 
@@ -310,7 +313,6 @@ function scanPage() {
   if (!settings.enabled) return;
   pruneObservedNodes(); // release observations for nodes the page has since removed
   pruneInlineState();   // release inline items the (virtualized) page has since removed
-  for (const el of hiddenNodes) if (!el.isConnected) hiddenNodes.delete(el);
   // Article page first: its request carries the on-screen text and edit stamp, so it
   // should own the URL's pending request when a teaser on the page links to itself.
   processArticlePage();
@@ -406,52 +408,108 @@ function createLazyIO() {
 }
 
 // ---------------------------------------------------------------------------
-// Hide topics: stories the background judged to be about a subject the user hides
+// Hide topics: a story the background judged to be about a subject the user hides is
+// covered by a gray box of exactly its own size, so the site's layout never moves (taking
+// stories out left gaps in dr.dk's grids). The box shows the site's own headline in a
+// softer gray and a "Vis" button that uncovers that one story, which then gets its
+// de-clickbaited headline like any other.
 // ---------------------------------------------------------------------------
 
-// What to hide for a teaser: the teaser itself, then up through wrappers that hold
-// nothing else (dr.dk: .hydra-card → .hydra-front-page-item → .dre-grid-layout-cell, or
-// the "Seneste nyt" band's <li>), so the grid/carousel closes the gap instead of keeping
-// an empty slot. Stops at the first ancestor with other content, so nothing that isn't
-// this story is ever hidden. config.hideClosest first widens a teaser that is only part
-// of its card (eb.dk's text half).
-function hideTargetFor(el) {
-  let target = (config.hideClosest && el.closest(config.hideClosest)) || el;
-  for (let i = 0; i < 4; i++) {
-    const p = target.parentElement;
-    if (!p || p === document.body || p.matches('main, [role="main"]')) break;
-    const alone = p.children.length === 1 &&
-      !Array.from(p.childNodes).some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim());
-    if (!alone) break;
-    target = p;
+// The story stays laid out but invisible (visibility also keeps its links out of the Tab
+// order and the accessibility tree); only the box is drawn. "compact" items (dr.dk's inline
+// "Kort nyt", whole articles in a list) are also cut to a short strip.
+// z-index stays auto, so the box never paints over the site's sticky header.
+const MUTED_CSS = `
+[${MUTED_ATTR}],[${MUTED_ATTR}] *,[${MUTED_ATTR}]::before,[${MUTED_ATTR}]::after{visibility:hidden!important}
+[${MUTED_ATTR}="compact"]{max-height:72px!important;overflow:hidden!important}
+.unb8-muted,.unb8-muted *{all:initial!important;box-sizing:border-box!important;visibility:visible!important;font:500 13px/1.35 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif!important}
+.unb8-muted{position:absolute!important;inset:0!important;display:flex!important;align-items:center!important;gap:10px!important;padding:8px 12px!important;overflow:hidden!important;border-radius:inherit!important;background:#e8e8e8!important;color:#8a8a8a!important}
+.unb8-muted--dark{background:#353535!important;color:#8c8c8c!important}
+.unb8-muted__title{flex:1 1 auto!important;min-width:0!important;display:-webkit-box!important;-webkit-box-orient:vertical!important;-webkit-line-clamp:3!important;overflow:hidden!important;color:inherit!important}
+.unb8-muted__show{flex:none!important;padding:3px 12px!important;border:1px solid currentColor!important;border-radius:999px!important;font-size:12px!important;color:#666!important;cursor:pointer!important}
+.unb8-muted--dark .unb8-muted__show{color:#bbb!important}
+.unb8-muted__show:focus-visible{outline:2px solid currentColor!important;outline-offset:2px!important}`;
+
+// True when the first opaque background behind el is dark: dr.dk keeps light pages but has
+// dark bands, so the box follows the page, not the browser's theme.
+function isDarkBehind(el) {
+  for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+    const m = getComputedStyle(n).backgroundColor.match(/rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/);
+    if (!m || (m[4] !== undefined && Number(m[4]) < 0.5)) continue;
+    return (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255 < 0.45;
   }
-  return target;
+  return false;
 }
 
-function hideItem(el) {
-  if (!document.getElementById('unb8-hide-style')) {
+// `title`: the site's own headline, shown in the box; `key`: the story's request key, kept
+// on the box for "Vis". config.hideClosest first widens a teaser that is only part of its
+// card (eb.dk's text half), so the image is covered too.
+function muteItem(item, title, compact, key) {
+  const target = (config.hideClosest && item.closest(config.hideClosest)) || item;
+  if (target.hasAttribute(MUTED_ATTR)) return;
+  if (!document.getElementById('unb8-muted-style')) {
     const style = document.createElement('style');
-    style.id = 'unb8-hide-style';
-    style.textContent = `[${HIDDEN_ATTR}]{display:none!important}`;
+    style.id = 'unb8-muted-style';
+    style.textContent = MUTED_CSS;
     (document.head || document.documentElement).appendChild(style);
   }
-  const target = hideTargetFor(el);
-  target.setAttribute(HIDDEN_ATTR, '');
-  hiddenNodes.add(target);
-  // A headed box of teasers (dr.dk's "Eriksen stopper karrieren" group) whose every story
-  // is now hidden would stay behind as an empty titled panel: hide the box too.
-  const group = config.hideGroupSelector && target.closest(config.hideGroupSelector);
-  if (group && !group.closest(`[${HIDDEN_ATTR}]`)) {
-    const teasers = group.querySelectorAll(config.articleSelector);
-    if (teasers.length && Array.from(teasers).every(t => t.closest(`[${HIDDEN_ATTR}]`))) hideItem(group);
+  // The box is positioned against the story; `position: relative` alone moves nothing.
+  if (getComputedStyle(target).position === 'static') {
+    target.setAttribute('data-unb8-pos', target.style.position);
+    target.style.position = 'relative';
+  }
+  const box = document.createElement('div');
+  box.className = isDarkBehind(target) ? 'unb8-muted unb8-muted--dark' : 'unb8-muted';
+  box.title = 'Skjult af unb8: handler om et emne, du har valgt fra';
+  box.dataset.key = key;
+  const text = document.createElement('span');
+  text.className = 'unb8-muted__title';
+  text.textContent = `🎣 ${title}`;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'unb8-muted__show';
+  btn.textContent = 'Vis';
+  btn.setAttribute('aria-label', `Vis skjult historie: ${title}`);
+  box.append(text, btn);
+  target.setAttribute(MUTED_ATTR, compact ? 'compact' : '');
+  target.appendChild(box);
+}
+
+function unmuteItem(target) {
+  target.querySelector(':scope > .unb8-muted')?.remove();
+  target.removeAttribute(MUTED_ATTR);
+  if (target.hasAttribute('data-unb8-pos')) {
+    target.style.position = target.getAttribute('data-unb8-pos');
+    target.removeAttribute('data-unb8-pos');
   }
 }
 
-function unhideAll() {
-  hiddenNodes.forEach(el => el.removeAttribute(HIDDEN_ATTR));
-  hiddenNodes.clear();
-  // Also any copy a body restore re-created from an innerHTML snapshot.
-  document.querySelectorAll(`[${HIDDEN_ATTR}]`).forEach(el => el.removeAttribute(HIDDEN_ATTR));
+// Queries the DOM rather than tracking nodes, so a copy an article-body restore re-created
+// from its innerHTML snapshot is cleaned up too.
+function unmuteAll(root = document) {
+  root.querySelectorAll(`[${MUTED_ATTR}]`).forEach(unmuteItem);
+}
+
+// One capturing listener for every box (also those in restored snapshot copies, which
+// have no listeners of their own). The box sits on top of the story's link area: a click
+// on it must never open the story, and "Vis" uncovers the story and asks for its headline,
+// this time without a hide decision.
+function onMutedClick(e) {
+  const box = e.target.closest?.('.unb8-muted');
+  if (!box) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.type !== 'click' || !e.target.closest('.unb8-muted__show')) return;
+  shownKeys.add(box.dataset.key);
+  const target = box.parentElement;
+  unmuteItem(target);
+  const inline = !!config.inlineArticle && target.matches(config.inlineArticle.containerSelector);
+  const item = (inline || target.matches(config.articleSelector)) ? target : target.querySelector(config.articleSelector);
+  if (!item) return;
+  // Unclaimed (a Condense toggle releases inline items): scan now, as removing the box
+  // adds no nodes and so wakes no scan of its own.
+  if (!item.dataset.unbaitProcessed) { scanPage(); return; }
+  if (inline) dispatchInlineArticle(item); else dispatchTeaser(item);
 }
 
 // Register / cancel a below-fold item with the lazy observer, keeping observedNodes in
@@ -543,14 +601,15 @@ function dispatchTeaser(article) {
   const originalTitle = getOriginalTitle(config, titleEl, link);
 
   const epoch = teaserEpoch;
+  const key = articleKey(url, article, originalTitle);
 
   // The site's headline goes along so the background can spot a retitled teaser — the
   // first sign that a developing story's cached headline is out of date.
   chrome.runtime.sendMessage({
     action: 'generateTitle',
-    url: articleKey(url, article, originalTitle),
+    url: key,
     headline: originalTitle,
-    classify: settings.hideTopics
+    classify: settings.hideTopics && !shownKeys.has(key)
   }, (response) => {
     if (chrome.runtime.lastError) {
       console.log('unb8: message failed', chrome.runtime.lastError.message);
@@ -561,7 +620,7 @@ function dispatchTeaser(article) {
     if (!settings.enabled || epoch !== teaserEpoch || !article.dataset.unbaitProcessed) return;
     if (response && response.success && response.hide === true) {
       // Hidden stories come back without a headline: none was written for them.
-      if (settings.hideTopics) hideItem(article);
+      if (settings.hideTopics) muteItem(article, originalTitle, false, key);
     } else if (response && response.success && response.title) {
       applyNewTitle(article, titleEl, originalTitle, response.title, { fit: config.titleFit });
     } else {
@@ -909,10 +968,10 @@ function dispatchInlineArticle(article) {
   // condensed body); otherwise just the de-clickbaited headline. With hide topics on too,
   // the hide decision comes first: a hidden item needs no rewrite.
   if (settings.rewriteArticles && text.length >= 200) {
-    if (settings.hideTopics) {
+    if (settings.hideTopics && !shownKeys.has(key)) {
       chrome.runtime.sendMessage({ action: 'decideHide', url: key, text, headline: originalTitle }, (response) => {
         if (chrome.runtime.lastError || !isInlineResponseCurrent(epoch, article)) return;
-        if (response && response.hide === true && settings.hideTopics) hideItem(article);
+        if (response && response.hide === true && settings.hideTopics) muteItem(article, originalTitle, true, key);
         else rewrite();
       });
     } else {
@@ -924,10 +983,11 @@ function dispatchInlineArticle(article) {
 }
 
 function requestInlineHeadline(cfg, article, titleEl, body, key, originalTitle, text, epoch) {
-  chrome.runtime.sendMessage({ action: 'generateTitle', url: key, text, headline: originalTitle, classify: settings.hideTopics }, (response) => {
+  const classify = settings.hideTopics && !shownKeys.has(key);
+  chrome.runtime.sendMessage({ action: 'generateTitle', url: key, text, headline: originalTitle, classify }, (response) => {
     if (chrome.runtime.lastError || !isInlineResponseCurrent(epoch, article)) return;
     if (response && response.success && response.hide === true) {
-      if (settings.hideTopics) hideItem(article);
+      if (settings.hideTopics) muteItem(article, originalTitle, true, key);
     } else if (response && response.success && response.title) {
       applyInlineArticle(cfg, article, titleEl, body, originalTitle, response.title, null);
     } else {
@@ -1050,6 +1110,7 @@ function setButtonState(btn, showingAi) {
 // snapshot re-creates the "Læs også" teasers inside it with our flags and AI text but
 // without the toggle's listeners — reverting them lets the next scan re-claim them.
 function revertAllTeasers(root = document) {
+  unmuteAll(root);
   root.querySelectorAll('[data-unbait-processed]').forEach(container => {
     // The article-page <h1> also carries unbaitProcessed but is owned by revertArticlePage.
     if (config.articlePage && container.matches(config.articlePage.headingSelector)) return;
