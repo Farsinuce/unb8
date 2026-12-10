@@ -1,65 +1,49 @@
+// First-run page: paste a key, it is saved at once and checked when typing stops.
 document.addEventListener('DOMContentLoaded', () => {
   const apiKeyInput = document.getElementById('apiKey');
-  const modelSelect = document.getElementById('model');
-  const saveButton = document.getElementById('saveAndTest');
   const statusDiv = document.getElementById('status');
+  const FREE_PICK = 'meta/muse-ember-1.1:free'; // head of the background's free chain
 
-  // Load saved settings if they exist (e.g. if user re-opens onboarding)
-  chrome.storage.local.get(['openRouterApiKey', 'selectedModel'], (result) => {
-    if (result.openRouterApiKey) {
-      apiKeyInput.value = result.openRouterApiKey;
-    }
-    if (result.selectedModel) {
-      modelSelect.value = result.selectedModel;
-      if (!modelSelect.value) {
-        // Stored model no longer in the list: persist the fallback, don't just show it.
-        modelSelect.value = 'auto';
-        chrome.storage.local.set({ selectedModel: 'auto' });
-      }
+  chrome.storage.local.get('openRouterApiKey', (r) => {
+    if (r.openRouterApiKey) {
+      apiKeyInput.value = r.openRouterApiKey;
+      check();
     }
   });
 
-  saveButton.addEventListener('click', async () => {
-    const apiKey = apiKeyInput.value.trim();
-    const model = modelSelect.value || 'auto';
-
-    if (!apiKey) {
-      showStatus('Please enter an API Key.', 'error');
-      return;
-    }
-
-    showStatus('Checking API key...', 'loading');
-    saveButton.disabled = true;
-
-    // Auth-only check (GET /key): free of charge and immune to the rate limits
-    // that would make a chat-completion test fail even with a perfectly valid key.
-    try {
-      const response = await fetch('https://openrouter.ai/api/v1/key', {
-        headers: { 'Authorization': `Bearer ${apiKey}` }
-      });
-
-      if (response.status === 401 || response.status === 403) {
-        throw new Error('Invalid API key');
-      }
-      if (!response.ok) {
-        throw new Error(`OpenRouter error: HTTP ${response.status}`);
-      }
-
-      // Key is valid — save settings.
-      chrome.storage.local.set({
-        openRouterApiKey: apiKey,
-        selectedModel: model
-      }, () => {
-        showStatus('Success! You are ready to go. You can close this tab.', 'success');
-        saveButton.textContent = 'Saved & Verified';
-      });
-
-    } catch (error) {
-      console.error(error);
-      showStatus(`Connection failed: ${error.message}`, 'error');
-      saveButton.disabled = false;
-    }
+  let timer = null;
+  apiKeyInput.addEventListener('input', () => {
+    chrome.storage.local.set({ openRouterApiKey: apiKeyInput.value.trim() });
+    clearTimeout(timer);
+    timer = setTimeout(check, 600);
   });
+
+  function check() {
+    const key = apiKeyInput.value.trim();
+    if (!key) { showStatus('', ''); return; }
+    showStatus('Checking the key…', 'loading');
+    chrome.runtime.sendMessage({ action: 'checkKey', key }, (r) => {
+      if (apiKeyInput.value.trim() !== key) return; // edited meanwhile
+      if (chrome.runtime.lastError || !r) {
+        showStatus('Could not check the key — it is saved; try the popup\'s Test connection later.', 'error');
+      } else if (r.valid === false) {
+        showStatus("OpenRouter didn't accept this key. Copy it again from your OpenRouter keys page.", 'error');
+      } else if (r.valid === null) {
+        showStatus(`Could not reach OpenRouter (${r.error}). The key is saved; unb8 will try it as you browse.`, 'warn');
+      } else if (r.freeTier) {
+        // A paid default can't answer on an account without credits: every request would
+        // fail over to the free chain anyway, so start there and say so.
+        chrome.storage.local.get('selectedModel', (s) => {
+          const paid = !s.selectedModel || !/:free$/i.test(s.selectedModel);
+          if (paid) chrome.storage.local.set({ selectedModel: FREE_PICK });
+          showStatus('✓ Key works. Your OpenRouter account has no credits yet, so unb8 uses free models. ' +
+            'After adding credits, pick Gemini 3.5 Flash Lite in the 🎣 toolbar menu.', 'success');
+        });
+      } else {
+        showStatus('✓ Key works — you are all set.', 'success');
+      }
+    });
+  }
 
   function showStatus(message, type) {
     statusDiv.textContent = message;

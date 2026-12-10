@@ -1,10 +1,16 @@
 // unb8 service worker: caching, article fetching, OpenRouter calls with free-model fallback.
 
-// Curated free models, in preferred order (hand-picked for Danish quality, verified
-// against /api/v1/models October 2026 — the GPT-OSS :free variants are gone). Used as
-// the head of the auto chain and as the fallback whenever live discovery
-// (getFreeModelChain) is unavailable. Keep in step with models.js.
+// The model used when the user hasn't picked one (new installs). Paid: without credits
+// its 402 falls straight through to the free chain below. Keep in step with models.js.
+const DEFAULT_MODEL = 'google/gemini-3.5-flash-lite';
+
+// Curated free models, in preferred order: the popup's two free picks first, then the
+// Gemma/Nemotron models hand-picked for Danish (all verified against /api/v1/models
+// December 2026). The head of the fallback chain behind every model, and the whole
+// chain when discovery (getFreeModelChain) is unavailable. Keep in step with models.js.
 const FREE_MODEL_CHAIN = [
+  'meta/muse-ember-1.1:free',
+  'nvidia/nemotron-3.5-super-vl:free',
   'google/gemma-4-31b-it:free',
   'google/gemma-4-26b-a4b-it:free',
   'nvidia/nemotron-3-ultra-550b-a55b:free'
@@ -26,6 +32,17 @@ const FREE_MODELS_TTL_MS = 24 * 60 * 60 * 1000; // 1 day
 // bumping the prefixes lets pruneCache drop the unversioned older entries at startup.
 const CACHE_PREFIX_TITLE = 'unbait_cache_v3_';
 const CACHE_PREFIX_REWRITE = 'unbait_rewrite_v2_';
+// Hide-topics decisions, kept apart from headlines: a hidden story never gets a headline.
+const CACHE_PREFIX_HIDE = 'unbait_hide_v1_';
+
+// How much article text a headline is written from (`articleChars` setting): the popup
+// offers 2000 / 5000 (default) / 0 = the whole article, which is still capped so one
+// endless page can't cost a fortune. A condensed article is always read in full (up to
+// the same cap): cutting it would silently drop the article's ending from the rewrite.
+const DEFAULT_ARTICLE_CHARS = 5000;
+const FULL_ARTICLE_MAX_CHARS = 20000;
+// The hide decision reads only the start of an article: the lead says what it is about.
+const DECISION_LEAD_CHARS = 600;
 const CACHE_TTL_MS = 2 * 24 * 60 * 60 * 1000; // 2 days
 
 // A cached headline is only as good as the article it was generated from, and breaking
@@ -109,16 +126,37 @@ chrome.runtime.onInstalled.addListener((details) => {
   // only knows the '~'-prefixed router alias (the bare id is absent from /api/v1/models
   // and its /endpoints lookup 404s, checked October 2026) — so every request silently
   // fell back to the free chain. Move such selections back to the real id.
-  // Likewise the GPT-OSS ':free' models, gone from OpenRouter since 1.2.10: back to Auto
-  // (the popup does this too, but only once it is opened).
+  // 1.2.12: Gemini 3.1 Flash Lite gives way to 3.5 Flash Lite, and the picker dropped
+  // "Auto". Existing users who were on the free chain (Auto, a retired GPT-OSS ':free'
+  // pick, or no stored choice, which used to mean Auto) stay free: they move to the head
+  // of that chain, which tries the same models in the same order. Only new installs get
+  // the paid DEFAULT_MODEL — never switch someone onto a model that spends their credits.
+  // A new install stores its default, so "no stored choice" only ever means a pre-1.2.12 user.
   chrome.storage.local.get('selectedModel', (r) => {
-    if (r.selectedModel === 'google/gemini-flash-latest') {
+    const m = r.selectedModel;
+    const fromBefore1212 = details.reason === 'update' && versionLessThan(details.previousVersion, '1.2.12');
+    if (details.reason === 'install' && !m) {
+      chrome.storage.local.set({ selectedModel: DEFAULT_MODEL });
+    } else if (m === 'google/gemini-flash-latest') {
       chrome.storage.local.set({ selectedModel: '~google/gemini-flash-latest' });
-    } else if (r.selectedModel === 'openai/gpt-oss-120b:free' || r.selectedModel === 'openai/gpt-oss-20b:free') {
-      chrome.storage.local.set({ selectedModel: 'auto' });
+    } else if (m === 'google/gemini-3.1-flash-lite') {
+      chrome.storage.local.set({ selectedModel: 'google/gemini-3.5-flash-lite' });
+    } else if (m === 'auto' || m === 'openai/gpt-oss-120b:free' || m === 'openai/gpt-oss-20b:free' || (!m && fromBefore1212)) {
+      chrome.storage.local.set({ selectedModel: FREE_MODEL_CHAIN[0] });
     }
   });
 });
+
+// '1.2.9' < '1.2.12' (numeric per part). An unknown version counts as older.
+function versionLessThan(a, b) {
+  if (!a) return true;
+  const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x < y;
+  }
+  return false;
+}
 
 // --- Missing-key toolbar badge -----------------------------------------------
 // Without a key the extension fails silently (every request errors, content.js only
@@ -202,8 +240,8 @@ async function pruneCache() {
     const now = Date.now();
     const toRemove = [];
     for (const [key, value] of Object.entries(all)) {
-      if (key.startsWith('unbait_cache_') || key.startsWith('unbait_rewrite_')) {
-        const isCurrent = key.startsWith(CACHE_PREFIX_TITLE) || key.startsWith(CACHE_PREFIX_REWRITE);
+      if (key.startsWith('unbait_cache_') || key.startsWith('unbait_rewrite_') || key.startsWith('unbait_hide_')) {
+        const isCurrent = key.startsWith(CACHE_PREFIX_TITLE) || key.startsWith(CACHE_PREFIX_REWRITE) || key.startsWith(CACHE_PREFIX_HIDE);
         if (!isCurrent || !value || typeof value !== 'object' || !value.ts || (now - value.ts) > CACHE_TTL_MS) {
           toRemove.push(key);
         }
@@ -295,7 +333,7 @@ async function freeTierBlockedUntil() {
   const r = await chrome.storage.local.get([FREE_BLOCK_KEY, 'selectedModel']);
   const until = (r[FREE_BLOCK_KEY] && r[FREE_BLOCK_KEY].until) || 0;
   if (until <= Date.now()) return null;
-  const selected = r.selectedModel || 'auto';
+  const selected = r.selectedModel || DEFAULT_MODEL;
   return (selected === 'auto' || selected.endsWith(':free')) ? until : null;
 }
 
@@ -357,10 +395,34 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
 
+  // Popup + onboarding: is this key accepted, and has the account ever bought credits?
+  if (request.action === 'checkKey') {
+    checkApiKey(request.key).then(sendResponse);
+    return true;
+  }
+
+  // Inline "Kort nyt" in condense mode: hidden or not, before the rewrite is asked for.
+  if (request.action === 'decideHide') {
+    (async () => {
+      const topics = await getHideTopics();
+      if (!topics) return { hide: false };
+      return decideHide(request.url, request.text, request.headline, topics).then(d => ({ hide: d.hide }));
+    })().catch(() => ({ hide: false })).then(sendResponse);
+    return true;
+  }
+
+  // Popup: name + price of a model id (curated or pasted), from the cached catalogue.
+  if (request.action === 'modelInfo') {
+    getModelInfo(request.model).then(sendResponse);
+    return true;
+  }
+
   if (request.action === 'generateTitle') {
     let pending = pendingTitleRequests.get(request.url);
     if (!pending) {
-      pending = handleGenerateTitle(request.url, request.text, request.source, request.headline, request.modifiedAt)
+      // `classify`: the requester (a teaser or inline item) can hide the story, so a
+      // hide-topics decision is wanted even on a cache hit. Article pages never hide.
+      pending = handleGenerateTitle(request.url, request.text, request.source, request.headline, request.modifiedAt, request.classify === true)
         .finally(() => pendingTitleRequests.delete(request.url));
       pendingTitleRequests.set(request.url, pending);
     }
@@ -406,7 +468,7 @@ async function handleTestConnection() {
   if (result.success) {
     // `selected` lets the popup flag a chosen model that didn't answer (fallback hid it).
     const { selectedModel } = await chrome.storage.local.get('selectedModel');
-    return { success: true, model: result.model, selected: selectedModel || 'auto' };
+    return { success: true, model: result.model, selected: selectedModel || DEFAULT_MODEL };
   }
   const authFailed = /HTTP 401/.test(result.error || '');
   if (authFailed) {
@@ -415,17 +477,89 @@ async function handleTestConnection() {
   return { success: false, keyValid: keyConfirmed, error: result.error };
 }
 
+// --- Hide topics ---------------------------------------------------------------
+// The user's "hide stories about…" subjects, or null when the feature is off/empty.
+// Each story is judged by the decision model (`decisionModel` setting, 'same' = the AI
+// model) BEFORE any headline is written, from a few hundred characters: the site's
+// headline, the link and the article's lead (or the cached AI headline). A hidden story
+// never gets a headline, so its big headline prompt is never sent. Decisions are cached
+// per URL and subject list for the cache TTL; failures fail open (the story stays).
+async function getHideTopics() {
+  const r = await chrome.storage.local.get(['hideTopicsEnabled', 'hideTopics']);
+  if (r.hideTopicsEnabled !== true || !Array.isArray(r.hideTopics)) return null;
+  const topics = r.hideTopics.map(t => String(t).replace(/\s+/g, ' ').trim().slice(0, 60)).filter(Boolean).slice(0, 15);
+  return topics.length ? topics : null;
+}
+
+// Identifies a subject list, so a cached decision is reused only for the same list.
+function topicsKey(topics) {
+  return hashString(topics.map(t => t.toLowerCase()).sort().join('\n'));
+}
+
+function topicsList(topics) {
+  return topics.map(t => `"${t.replace(/"/g, "'")}"`).join(', ');
+}
+
+// Should this story be hidden? Returns { hide, article } — `article` is the page fetched
+// to read its lead, handed on so the headline (if the story stays) needs no second fetch.
+async function decideHide(url, providedText, headline, topics) {
+  const key = topicsKey(topics);
+  const decisionKey = CACHE_PREFIX_HIDE + url;
+  const stored = (await chrome.storage.local.get(decisionKey))[decisionKey];
+  if (stored && stored.key === key && Date.now() - (stored.ts || 0) < CACHE_TTL_MS) return { hide: stored.value };
+
+  // Evidence, cheapest first: text the page sent (inline items), the cached factual
+  // headline, else the article's lead (the fetch the headline needs anyway).
+  const cachedTitle = await getCached(CACHE_PREFIX_TITLE + url);
+  let lead = providedText || '';
+  let article = null;
+  if (!lead && !cachedTitle && /^https?:/i.test(url)) {
+    article = await fetchArticle(url, { headline });
+    if (!article.error) lead = article.text;
+  }
+  const { decisionModel } = await chrome.storage.local.get('decisionModel');
+  const result = await callOpenRouterWithFallback(
+    buildTopicPrompt({ title: cachedTitle && cachedTitle.title, headline, url, lead: lead.slice(0, DECISION_LEAD_CHARS), topics }),
+    { model: (decisionModel && decisionModel !== 'same') ? decisionModel : null, maxTokensFree: 300, maxTokensPaid: 50 }
+  );
+  if (!result.success) return { hide: false, article };
+  const answer = result.content.trim().replace(/^[^a-zæøå]+/i, '').toLowerCase();
+  const value = /^(yes|ja)\b/.test(answer) ? true : /^(no|nej)\b/.test(answer) ? false : null;
+  if (value === null) return { hide: false, article };
+  await setCached(decisionKey, { key, value, ts: Date.now() });
+  console.log(`unb8: ${value ? 'hiding' : 'keeping'} ${url} (decided by ${result.model})`);
+  return { hide: value, article };
+}
+
 // `headline` is the headline as the page shows it (teasers and universal mode);
 // `modifiedAt` is the edit stamp content.js read from an open article page.
-async function handleGenerateTitle(url, providedText, source, headline, modifiedAt) {
+// `classify`: the requester (a teaser or inline item) can hide the story. With hide topics
+// on, the decision comes first and a hidden story is answered { success, hide: true }
+// without a headline; otherwise the reply carries hide: false next to the headline.
+async function handleGenerateTitle(url, providedText, source, headline, modifiedAt, classify) {
+  const { extensionEnabled } = await chrome.storage.local.get('extensionEnabled');
+  // Universal mode is a manual, explicit one-shot action, so it runs even when the
+  // automatic tuned-site rewriting is toggled off.
+  if (extensionEnabled === false && source !== 'universal') {
+    return { success: false, error: 'Extension is disabled' };
+  }
+  const topics = (classify && source !== 'universal') ? await getHideTopics() : null;
+  if (!topics) return generateTitle(url, providedText, source, headline, modifiedAt);
+  let decision;
   try {
-    const settings = await chrome.storage.local.get(['extensionEnabled']);
-    // Universal mode is a manual, explicit one-shot action, so it runs even when the
-    // automatic tuned-site rewriting is toggled off.
-    if (settings.extensionEnabled === false && source !== 'universal') {
-      return { success: false, error: 'Extension is disabled' };
-    }
+    decision = await decideHide(url, providedText, headline, topics);
+  } catch (e) {
+    console.warn('unb8: hide-topics decision failed', e);
+    decision = { hide: false };
+  }
+  if (decision.hide) return { success: true, hide: true };
+  const result = await generateTitle(url, providedText, source, headline, modifiedAt, decision.article);
+  return result.success ? { ...result, hide: false } : result;
+}
 
+// `prefetched`: the article decideHide already fetched for this request, if any.
+async function generateTitle(url, providedText, source, headline, modifiedAt, prefetched) {
+  try {
     // 1. Check Cache. Synthetic keys (universal://, shortnews://) hash the text they were
     // made from, so their hits are always current. A real article URL is not: a developing
     // story keeps its URL while the text changes, so its hit must still match the article.
@@ -482,8 +616,8 @@ async function handleGenerateTitle(url, providedText, source, headline, modified
       return { success: false, error: `Not enough text to work with (${providedText ? providedText.length : 0} chars)` };
     } else {
       // A cached live blog's Norkon channel (and featured post) is known, so a re-check
-      // goes straight to Norkon.
-      article = await fetchArticle(url, {
+      // goes straight to Norkon. A page decideHide just fetched is reused as is.
+      article = (prefetched && !prefetched.error && !cachedTitle) ? prefetched : await fetchArticle(url, {
         headline,
         liveblog: cachedTitle && cachedTitle.liveblog,
         postId: cachedTitle && cachedTitle.postId
@@ -506,8 +640,9 @@ async function handleGenerateTitle(url, providedText, source, headline, modified
       }
     }
 
-    // 3. Call OpenRouter API
-    const prompt = buildHeadlinePrompt(article.text);
+    // 3. Call OpenRouter API, with as much of the article as the user's setting allows
+    const { articleChars } = await chrome.storage.local.get('articleChars');
+    const prompt = buildHeadlinePrompt(trimArticleText(article.text, articleChars));
     const apiResult = await callOpenRouterWithFallback(prompt, { maxTokensFree: 1000, maxTokensPaid: 100 });
 
     // 4. Cache Result, with the article version it was made from
@@ -556,6 +691,7 @@ async function handleRewriteArticle(url, originalTitle, articleText, modifiedAt)
     // A rewrite is only reused for the same version of the article. Its text always comes
     // from the open page (one extraction path), so without an edit stamp the text hash
     // works as the version too.
+    articleText = articleText.slice(0, FULL_ARTICLE_MAX_CHARS);
     const version = articleVersion(modifiedAt, articleText);
     const cacheKey = CACHE_PREFIX_REWRITE + url;
     const cachedRewrite = await getCached(cacheKey);
@@ -564,7 +700,10 @@ async function handleRewriteArticle(url, originalTitle, articleText, modifiedAt)
     }
 
     const prompt = buildRewritePrompt(originalTitle, articleText);
-    const apiResult = await callOpenRouterWithFallback(prompt, { maxTokensFree: 4000, maxTokensPaid: 1500 });
+    // The answer grows with the article: ~1 output token per 6 input characters, so a long
+    // read isn't cut off (and billed twice by the bigger-budget retry) at a fixed limit.
+    const outBudget = Math.min(4000, Math.max(1500, Math.round(articleText.length / 6)));
+    const apiResult = await callOpenRouterWithFallback(prompt, { maxTokensFree: Math.max(4000, outBudget), maxTokensPaid: outBudget });
     if (!apiResult.success) {
       return { success: false, error: apiResult.error || 'AI rewrite failed' };
     }
@@ -596,6 +735,38 @@ ONLY output the headline, nothing else.
 
 Article Text:
 ${articleText}`;
+}
+
+// Cut article text to the user's `articleChars` budget (2000 / 5000 / 0 = whole article,
+// capped at FULL_ARTICLE_MAX_CHARS), ending at a paragraph or sentence break near the
+// limit rather than mid-word.
+function trimArticleText(text, articleChars) {
+  const n = Number(articleChars);
+  const limit = n === 0 ? FULL_ARTICLE_MAX_CHARS : (n > 0 ? n : DEFAULT_ARTICLE_CHARS);
+  text = String(text || '');
+  if (text.length <= limit) return text;
+  const cut = text.slice(0, limit);
+  const breakAt = Math.max(cut.lastIndexOf('\n'), cut.lastIndexOf('. '));
+  return breakAt > limit * 0.7 ? cut.slice(0, breakAt + 1).trim() : cut;
+}
+
+// The decision model's prompt: what the subjects are, and a few hundred characters of
+// evidence — the factual AI headline when one is cached, the site's headline, the link
+// (URL sections like /sporten/ are strong hints) and the article's lead.
+const SUBJECTS_HINT = 'Read each subject broadly and in any language (e.g. "sport" covers football, cycling and athletes; "kendte" covers celebrities and royals), but only answer yes when it is the story\'s main subject, not a passing mention.';
+
+function buildTopicPrompt({ title, headline, url, lead, topics }) {
+  const lines = [];
+  if (title) lines.push(`Factual headline: ${title}`);
+  if (headline && headline !== title) lines.push(`Headline on the site: ${headline}`);
+  if (/^https?:/i.test(url)) lines.push(`Link: ${url.split(/[?#]/)[0]}`);
+  if (lead) lines.push(`Start of the article: ${lead.replace(/\s+/g, ' ').trim()}`);
+  return `Decide whether a news story is mainly about any of these subjects. ${SUBJECTS_HINT}
+Subjects: ${topicsList(topics)}
+
+${lines.join('\n')}
+
+Answer with only "yes" or "no".`;
 }
 
 function buildRewritePrompt(originalTitle, articleText) {
@@ -650,7 +821,7 @@ function cleanHeadline(raw) {
   let title = lines.find(l => bare(l) && !bare(l).endsWith(':')) || lines[0] || '';
   title = title.replace(/^#{1,6}\s*/, '');                          // markdown heading
   title = title.replace(/^[*_`]+|[*_`]+$/g, '').trim();             // markdown emphasis
-  title = title.replace(/^(overskrift|headline)\s*[:\-]\s*/i, '');  // label prefix
+  title = title.replace(/^(overskrift|headline|line\s*1|linje\s*1)\s*[:.)\-]\s*/i, '');  // label prefix
   title = title.replace(/^[*_`]+|[*_`]+$/g, '').trim();             // emphasis inside label
   // Strip ONE pair of wrapping quotes (incl. curly, guillemet and Danish low-9 styles), and
   // only when it really wraps the whole line: no quote mark of the same kind inside.
@@ -973,6 +1144,7 @@ const FREE_MODELS_RETRY_MS = 30 * 60 * 1000;
 async function refreshFreeModelChain(staleModels) {
   try {
     const catalogue = await fetchModelCatalogue();
+    await storeCompactCatalogue(catalogue); // the popup's model info rides on the same fetch
     const live = filterFreeModels(catalogue);                     // catalogue entries
     const liveIds = new Set(live.map(m => m.id));
     const curated = FREE_MODEL_CHAIN.filter(id => liveIds.has(id));
@@ -1015,6 +1187,75 @@ async function fetchModelCatalogue() {
   return list;
 }
 
+// ---- Model info for the popup ----------------------------------------------
+// The popup shows the chosen model's name and price, and checks a pasted custom id,
+// from a compact copy of the catalogue: { id: [name, $/prompt token, $/completion
+// token] } (~50 KB), refreshed daily together with the free chain.
+const MODEL_CATALOGUE_KEY = 'unbait_model_catalogue_v1';
+let cataloguePromise = null;
+
+async function storeCompactCatalogue(list) {
+  const models = {};
+  for (const m of list) {
+    if (typeof m.id !== 'string') continue;
+    const p = m.pricing || {};
+    models[m.id] = [m.name || m.id, String(p.prompt ?? ''), String(p.completion ?? '')];
+  }
+  await setCached(MODEL_CATALOGUE_KEY, { ts: Date.now(), models });
+  return models;
+}
+
+async function getCompactCatalogue() {
+  const cached = (await chrome.storage.local.get(MODEL_CATALOGUE_KEY))[MODEL_CATALOGUE_KEY];
+  if (cached && cached.models && Date.now() - (cached.ts || 0) < FREE_MODELS_TTL_MS) return cached.models;
+  if (!cataloguePromise) {
+    cataloguePromise = fetchModelCatalogue()
+      .then(storeCompactCatalogue)
+      .catch((e) => { if (cached && cached.models) return cached.models; throw e; })
+      .finally(() => { cataloguePromise = null; });
+  }
+  return cataloguePromise;
+}
+
+// { found, id, name, prompt, completion } ($ per token; a negative price means the
+// router decides per request), { found: false }, or { error } when OpenRouter can't be
+// reached. A routing suffix (':nitro', ':floor'…) isn't a catalogue entry of its own, so
+// it is looked up as its base model — but never ':free', whose base is a paid model.
+async function getModelInfo(model) {
+  const id = String(model || '').trim();
+  if (!id) return { found: false };
+  try {
+    const models = await getCompactCatalogue();
+    let matched = id;
+    if (!models[matched] && /:[\w-]+$/.test(id) && !/:free$/i.test(id)) matched = id.replace(/:[\w-]+$/, '');
+    const entry = models[matched];
+    if (!entry) return { found: false };
+    return { found: true, id: matched, name: entry[0], prompt: Number(entry[1]), completion: Number(entry[2]) };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+// Validate a key with the free GET /key (no model call, immune to rate limits).
+// valid: true / false / null (couldn't tell). freeTier: the account never bought credits,
+// so paid models can't answer and unb8 runs on the free fallback chain.
+async function checkApiKey(key) {
+  key = String(key || '').trim();
+  if (!key) return { valid: false, error: 'No API key' };
+  try {
+    const res = await fetchWithTimeout('https://openrouter.ai/api/v1/key', 15000, {
+      headers: { 'Authorization': `Bearer ${key}` }
+    });
+    if (res.status === 401 || res.status === 403) return { valid: false, error: 'Invalid API key' };
+    if (!res.ok) return { valid: null, error: `OpenRouter error: HTTP ${res.status}` };
+    let data = {};
+    try { data = JSON.parse(res.body).data || {}; } catch { /* keep defaults */ }
+    return { valid: true, freeTier: data.is_free_tier === true };
+  } catch (e) {
+    return { valid: null, error: e.name === 'AbortError' ? 'Timed out' : e.message };
+  }
+}
+
 // Keep the genuinely-free text models. Free means both prompt and completion cost "0";
 // text means it can emit text (skip image/audio).
 function filterFreeModels(list) {
@@ -1032,15 +1273,16 @@ function filterFreeModels(list) {
 
 // Try the selected model first (or the whole free chain when set to 'auto'),
 // falling back through the remaining free models on retryable failures.
+// `model` overrides the selected model (the hide-topics decision model).
 // `ignoreFreeBlock` (Test Connection) tries the free models despite a stored block.
-async function callOpenRouterWithFallback(prompt, { maxTokensFree, maxTokensPaid, ignoreFreeBlock = false }) {
+async function callOpenRouterWithFallback(prompt, { maxTokensFree, maxTokensPaid, ignoreFreeBlock = false, model: modelOverride = null }) {
   const settings = await chrome.storage.local.get(['openRouterApiKey', 'selectedModel', FREE_BLOCK_KEY]);
   const apiKey = settings.openRouterApiKey;
   if (!apiKey) {
     return { success: false, error: 'No API Key configured' };
   }
 
-  const selected = settings.selectedModel || 'auto';
+  const selected = modelOverride || settings.selectedModel || DEFAULT_MODEL;
   // Live-discovered free chain (curated head + current extras), falling back to the
   // static curated list if discovery is unavailable.
   const freeChain = await getFreeModelChain();

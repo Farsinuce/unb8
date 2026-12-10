@@ -26,6 +26,9 @@ const SITE_CONFIG = {
     // Never use a bare 'a': cards contain duplicate/utility anchors (e.g. "Læs hele artiklen",
     // and .dre-teaser's aria-hidden image link a.dre-teaser-image__link).
     linkSelector: 'a.hydra-card-title, a.hydra-teaser-title, a.dre-teaser-title',
+    // A titled box of related teasers on the front page; hide topics hides the whole box
+    // once all of its stories are hidden (verified December 2026).
+    hideGroupSelector: '.hydra-front-page-teaser-group',
     // The "Seneste nyt" band's outer .hydra-teaser-title__text wraps the inner
     // .hydra-latest-news-item__title-text that carries DR's 2-line clamp: target the inner
     // one there (writing into the outer span would delete it and the band would grow).
@@ -124,6 +127,9 @@ const SITE_CONFIG = {
     // now video pages, kept because title + caption still make a useful headline. Also
     // accept LIVE blogs under /eblive/ (the user wants those de-clickbaited too). Podcasts,
     // off-site bold.dk links and /side9/ galleries (no text at all) stay rejected.
+    // .dre-item__text is only the text half of a teaser: hide its whole <article> so the
+    // image doesn't stay behind (see hideTargetFor).
+    hideClosest: 'article.dre-item',
     isArticleUrl: (u) => {
       if (!onDomain(u.hostname, 'ekstrabladet.dk')) return false;
       if (u.pathname.startsWith('/side9/')) return false;
@@ -156,7 +162,9 @@ function getSiteConfig() {
 }
 
 const config = getSiteConfig();
-const settings = { enabled: true, rewriteArticles: false, lazyLoad: true };
+// hideTopics: hide-topics is switched on AND has at least one subject (the background
+// reads the subjects itself; the page only needs to know whether to ask and act).
+const settings = { enabled: true, rewriteArticles: false, lazyLoad: true, hideTopics: false };
 let observer = null;
 let scanTimer = null;
 // Shared IntersectionObserver for viewport-lazy dispatch: teasers and inline items
@@ -164,6 +172,12 @@ let scanTimer = null;
 // content the user never reaches costs no tokens. Created in start(), torn down in stop().
 let lazyIO = null;
 const LAZY_IO_MARGIN = '300px'; // pre-zone: start a teaser's round-trip just before it's visible
+// With hide topics on, decide well ahead of the reader, so a story disappears before it
+// scrolls into view instead of under their eyes.
+const LAZY_IO_MARGIN_HIDING = '1500px';
+// Elements hidden by hide topics (the outermost wrapper of a teaser, see hideTargetFor).
+const hiddenNodes = new Set();
+const HIDDEN_ATTR = 'data-unb8-hidden';
 // Elements currently registered with lazyIO (below the fold, awaiting scroll). Tracked so
 // we can unobserve nodes dr.dk virtualizes away before they ever intersect (the observer
 // would otherwise pin them for the page's lifetime) and reject stale queued intersections.
@@ -184,14 +198,32 @@ if (config) {
   init();
 }
 
+function hideTopicsActive(enabled, topics) {
+  return enabled === true && Array.isArray(topics) && topics.some(t => String(t).trim());
+}
+
 async function init() {
-  const stored = await chrome.storage.local.get(['extensionEnabled', 'rewriteArticles', 'lazyLoad']);
+  const stored = await chrome.storage.local.get(['extensionEnabled', 'rewriteArticles', 'lazyLoad', 'hideTopicsEnabled', 'hideTopics']);
   settings.enabled = stored.extensionEnabled !== false; // default: on
   settings.rewriteArticles = stored.rewriteArticles === true; // default: off
   settings.lazyLoad = stored.lazyLoad !== false; // default: on (viewport-lazy dispatch)
+  settings.hideTopics = hideTopicsActive(stored.hideTopicsEnabled, stored.hideTopics); // default: off
+  let hideState = { enabled: stored.hideTopicsEnabled, topics: stored.hideTopics };
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
+    if (changes.hideTopicsEnabled || changes.hideTopics) {
+      if (changes.hideTopicsEnabled) hideState.enabled = changes.hideTopicsEnabled.newValue;
+      if (changes.hideTopics) hideState.topics = changes.hideTopics.newValue;
+      settings.hideTopics = hideTopicsActive(hideState.enabled, hideState.topics);
+      if (settings.enabled) {
+        // Re-ask for every story — the same clean rebuild as a lazy-load switch. Cached
+        // headlines and decisions return at once; new subjects get new decisions, and
+        // stories that were hidden (and so never got a headline) get one when shown again.
+        stop();
+        start();
+      }
+    }
     if (changes.extensionEnabled) {
       settings.enabled = changes.extensionEnabled.newValue !== false;
       if (settings.enabled) {
@@ -266,6 +298,7 @@ function stop() {
   revertInlineArticles();
   revertArticlePage();
   revertAllTeasers();
+  unhideAll();
   console.log('unb8: Disabled, original headlines restored');
 }
 
@@ -273,6 +306,7 @@ function scanPage() {
   if (!settings.enabled) return;
   pruneObservedNodes(); // release observations for nodes the page has since removed
   pruneInlineState();   // release inline items the (virtualized) page has since removed
+  for (const el of hiddenNodes) if (!el.isConnected) hiddenNodes.delete(el);
   // Article page first: its request carries the on-screen text and edit stamp, so it
   // should own the URL's pending request when a teaser on the page links to itself.
   processArticlePage();
@@ -364,7 +398,56 @@ function createLazyIO() {
         dispatchTeaser(el);
       }
     }
-  }, { rootMargin: LAZY_IO_MARGIN });
+  }, { rootMargin: settings.hideTopics ? LAZY_IO_MARGIN_HIDING : LAZY_IO_MARGIN });
+}
+
+// ---------------------------------------------------------------------------
+// Hide topics: stories the background judged to be about a subject the user hides
+// ---------------------------------------------------------------------------
+
+// What to hide for a teaser: the teaser itself, then up through wrappers that hold
+// nothing else (dr.dk: .hydra-card → .hydra-front-page-item → .dre-grid-layout-cell, or
+// the "Seneste nyt" band's <li>), so the grid/carousel closes the gap instead of keeping
+// an empty slot. Stops at the first ancestor with other content, so nothing that isn't
+// this story is ever hidden. config.hideClosest first widens a teaser that is only part
+// of its card (eb.dk's text half).
+function hideTargetFor(el) {
+  let target = (config.hideClosest && el.closest(config.hideClosest)) || el;
+  for (let i = 0; i < 4; i++) {
+    const p = target.parentElement;
+    if (!p || p === document.body || p.matches('main, [role="main"]')) break;
+    const alone = p.children.length === 1 &&
+      !Array.from(p.childNodes).some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim());
+    if (!alone) break;
+    target = p;
+  }
+  return target;
+}
+
+function hideItem(el) {
+  if (!document.getElementById('unb8-hide-style')) {
+    const style = document.createElement('style');
+    style.id = 'unb8-hide-style';
+    style.textContent = `[${HIDDEN_ATTR}]{display:none!important}`;
+    (document.head || document.documentElement).appendChild(style);
+  }
+  const target = hideTargetFor(el);
+  target.setAttribute(HIDDEN_ATTR, '');
+  hiddenNodes.add(target);
+  // A headed box of teasers (dr.dk's "Eriksen stopper karrieren" group) whose every story
+  // is now hidden would stay behind as an empty titled panel: hide the box too.
+  const group = config.hideGroupSelector && target.closest(config.hideGroupSelector);
+  if (group && !group.closest(`[${HIDDEN_ATTR}]`)) {
+    const teasers = group.querySelectorAll(config.articleSelector);
+    if (teasers.length && Array.from(teasers).every(t => t.closest(`[${HIDDEN_ATTR}]`))) hideItem(group);
+  }
+}
+
+function unhideAll() {
+  hiddenNodes.forEach(el => el.removeAttribute(HIDDEN_ATTR));
+  hiddenNodes.clear();
+  // Also any copy a body restore re-created from an innerHTML snapshot.
+  document.querySelectorAll(`[${HIDDEN_ATTR}]`).forEach(el => el.removeAttribute(HIDDEN_ATTR));
 }
 
 // Register / cancel a below-fold item with the lazy observer, keeping observedNodes in
@@ -462,7 +545,8 @@ function dispatchTeaser(article) {
   chrome.runtime.sendMessage({
     action: 'generateTitle',
     url: articleKey(url, article, originalTitle),
-    headline: originalTitle
+    headline: originalTitle,
+    classify: settings.hideTopics
   }, (response) => {
     if (chrome.runtime.lastError) {
       console.log('unb8: message failed', chrome.runtime.lastError.message);
@@ -471,7 +555,10 @@ function dispatchTeaser(article) {
     // Dropped if the user disabled the extension or switched lazy-loading (both revert
     // and unflag the teaser, then may re-claim it) while this request was in flight
     if (!settings.enabled || epoch !== teaserEpoch || !article.dataset.unbaitProcessed) return;
-    if (response && response.success && response.title) {
+    if (response && response.success && response.hide === true) {
+      // Hidden stories come back without a headline: none was written for them.
+      if (settings.hideTopics) hideItem(article);
+    } else if (response && response.success && response.title) {
       applyNewTitle(article, titleEl, originalTitle, response.title, { fit: config.titleFit });
     } else {
       console.log('unb8: Failed to generate title for', url.href, response?.error);
@@ -802,9 +889,7 @@ function dispatchInlineArticle(article) {
 
   const epoch = articleEpoch;
 
-  // With "Unbait article pages" on, these inline items get the full treatment
-  // (headline + condensed body); otherwise just the de-clickbaited headline.
-  if (settings.rewriteArticles && text.length >= 200) {
+  const rewrite = () => {
     chrome.runtime.sendMessage({ action: 'rewriteArticle', url: key, title: originalTitle, text }, (response) => {
       if (chrome.runtime.lastError || !isInlineResponseCurrent(epoch, article)) return;
       if (response && response.success) {
@@ -814,15 +899,32 @@ function dispatchInlineArticle(article) {
         requestInlineHeadline(cfg, article, titleEl, body, key, originalTitle, text, epoch);
       }
     });
+  };
+
+  // With "Condense articles" on, these inline items get the full treatment (headline +
+  // condensed body); otherwise just the de-clickbaited headline. With hide topics on too,
+  // the hide decision comes first: a hidden item needs no rewrite.
+  if (settings.rewriteArticles && text.length >= 200) {
+    if (settings.hideTopics) {
+      chrome.runtime.sendMessage({ action: 'decideHide', url: key, text, headline: originalTitle }, (response) => {
+        if (chrome.runtime.lastError || !isInlineResponseCurrent(epoch, article)) return;
+        if (response && response.hide === true && settings.hideTopics) hideItem(article);
+        else rewrite();
+      });
+    } else {
+      rewrite();
+    }
   } else {
     requestInlineHeadline(cfg, article, titleEl, body, key, originalTitle, text, epoch);
   }
 }
 
 function requestInlineHeadline(cfg, article, titleEl, body, key, originalTitle, text, epoch) {
-  chrome.runtime.sendMessage({ action: 'generateTitle', url: key, text }, (response) => {
+  chrome.runtime.sendMessage({ action: 'generateTitle', url: key, text, headline: originalTitle, classify: settings.hideTopics }, (response) => {
     if (chrome.runtime.lastError || !isInlineResponseCurrent(epoch, article)) return;
-    if (response && response.success && response.title) {
+    if (response && response.success && response.hide === true) {
+      if (settings.hideTopics) hideItem(article);
+    } else if (response && response.success && response.title) {
       applyInlineArticle(cfg, article, titleEl, body, originalTitle, response.title, null);
     } else {
       console.log('unb8: Failed to rewrite inline short-news headline.', response?.error);
@@ -1079,7 +1181,8 @@ function extractArticleText(ap, body) {
   } else {
     parts.push(body.innerText.trim()); // e.g. live blogs
   }
-  return parts.join('\n\n').substring(0, 6000);
+  // The background cuts this to the headline budget the user chose (and the rewrite's own).
+  return parts.join('\n\n').substring(0, 20000);
 }
 
 // Applies a new headline and (when paragraphs are given) a rewritten body.

@@ -170,9 +170,11 @@ function parseHtml(htmlString) {
     }
   }
 
-  // Truncate to avoid token limits (approx 1000 words / 5000 chars should be plenty for a summary/title)
+  // A safety cap only: how much of this reaches the model is the user's "article length"
+  // setting, applied in background.js (trimArticleText). Keep in step with
+  // FULL_ARTICLE_MAX_CHARS there.
   return {
-    text: text.substring(0, 5000),
+    text: text.substring(0, 20000),
     debug: debug,
     // Set only for a story shell page: where the actual story document lives.
     storySrc: storySrc,

@@ -5,45 +5,57 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Welcome to unb8</title>
   <link rel="stylesheet" href="common.css">
+  <style>
+    body { padding: 40px 16px; }
+    .container {
+      max-width: 560px; margin: 0 auto; padding: 32px;
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    }
+    h1 { font-size: 26px; margin-bottom: 8px; }
+    .lead { margin: 0 0 24px; color: var(--muted); }
+    ol.steps { list-style: none; counter-reset: step; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 22px; }
+    ol.steps > li { counter-increment: step; position: relative; padding-left: 40px; }
+    ol.steps > li::before {
+      content: counter(step); position: absolute; left: 0; top: -2px;
+      width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center;
+      font-weight: 700; font-size: 13px; color: var(--accent); background: var(--accent-soft);
+    }
+    h3 { font-size: 16px; margin-bottom: 6px; }
+    li p { margin: 0 0 10px; }
+    #status { margin-top: 10px; }
+    .note { margin: 26px 0 0; padding-top: 18px; border-top: 1px solid var(--border); font-size: 13px; color: var(--muted); }
+  </style>
 </head>
 <body>
-  <div class="container">
-    <h1>Welcome to unb8! 🎣</h1>
-    <p>You're one step away from a clickbait-free browsing experience.</p>
+  <main class="container">
+    <h1>🎣 Welcome to unb8</h1>
+    <p class="lead">unb8 swaps clickbait headlines on dr.dk for factual ones written by AI. Setup takes a minute.</p>
 
-    <div class="step active">
-      <h3>Step 1: Get an API Key</h3>
-      <p>unb8 uses AI to rewrite headlines. To keep it free and private, you use your own API key.</p>
-      <p>We recommend <strong>OpenRouter</strong> because it gives you access to several completely free models (Gemma, Nemotron and others) with one key.</p>
-      <a href="https://openrouter.ai/workspaces/default/keys" target="_blank" class="button">Get OpenRouter Key ↗</a>
-    </div>
+    <ol class="steps">
+      <li>
+        <h3>Create an OpenRouter API key</h3>
+        <p>unb8 talks to the AI with your own key — no account with us, nothing in between.</p>
+        <a href="https://openrouter.ai/workspaces/default/keys" target="_blank" class="button">Create a key ↗</a>
+      </li>
+      <li>
+        <h3>Paste it here</h3>
+        <input type="password" id="apiKey" placeholder="sk-or-…" autocomplete="off" spellcheck="false" aria-label="OpenRouter API key">
+        <div id="status" role="status"></div>
+      </li>
+      <li>
+        <h3>Read the news</h3>
+        <p>Open dr.dk: headlines are rewritten as you scroll. Click 🎣 on one to see the original. bt.dk and ekstrabladet.dk work too.</p>
+        <a href="https://www.dr.dk/" target="_blank" class="button secondary">Open dr.dk ↗</a>
+      </li>
+    </ol>
 
-    <div class="step">
-      <h3>Step 2: Enter Your Key</h3>
-      <div class="form-group">
-        <label for="apiKey">Paste your API Key here:</label>
-        <input type="password" id="apiKey" placeholder="sk-or-...">
-      </div>
-      
-      <div class="form-group">
-        <label for="model">Select AI Model:</label>
-        <!-- Options are populated by models.js (shared with popup.html). -->
-        <select id="model"></select>
-        <p class="help-text">"Auto" uses free models and costs nothing — if one is rate-limited, the next one is tried automatically.</p>
-      </div>
-
-      <button id="saveAndTest">Save & Test Connection</button>
-      <div id="status"></div>
-    </div>
-
-    <div class="step">
-      <h3>Step 3: Enjoy!</h3>
-      <p>Once connected, just visit <strong>dr.dk</strong> — unb8 is built for it: the front page, Nyheder, Seneste nyt (including the inline "Kort nyt" items) and article pages.</p>
-      <p><strong>bt.dk</strong> and <strong>ekstrabladet.dk</strong> are supported too.</p>
-      <p>Look for the 🎣 icon to toggle between the original and the AI-generated headline.</p>
-    </div>
-  </div>
-  <script src="models.js"></script>
+    <p class="note">
+      unb8 uses Gemini 3.5 Flash Lite by default: it needs OpenRouter credits and costs a
+      fraction of a cent per headline. Without credits it uses free models instead (slower,
+      with daily limits). Change the model, hide topics like sport, or condense whole
+      articles from the 🎣 button in your toolbar.
+    </p>
+  </main>
   <script src="onboarding.js"></script>
 </body>
 </html>

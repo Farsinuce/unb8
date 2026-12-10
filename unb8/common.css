@@ -1,234 +1,144 @@
+/* Shared by popup.html and onboarding.html. Colours are tokens so dark mode is one block. */
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --text: #1d2330;
+  --muted: #667085;
+  --border: #e4e7ec;
+  --field: #ffffff;
+  --accent: #1f6feb;
+  --accent-hover: #195fcc;
+  --accent-soft: rgba(31, 111, 235, 0.14);
+  --ok: #1a7f37;
+  --ok-bg: #e8f5ec;
+  --err: #c62828;
+  --err-bg: #fdecec;
+  --warn: #8a5d00;
+  --warn-bg: #fff6dd;
+  --chip: #eef2f7;
+  --secondary: #eef0f3;
+  --secondary-hover: #e1e4e9;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #16181d;
+    --card: #1f2229;
+    --text: #e6e8ec;
+    --muted: #9aa3b2;
+    --border: #323741;
+    --field: #262a32;
+    --accent: #4c8dff;
+    --accent-hover: #6aa1ff;
+    --accent-soft: rgba(76, 141, 255, 0.2);
+    --ok: #5cc97a;
+    --ok-bg: #16301f;
+    --err: #ff8a80;
+    --err-bg: #3a1d1d;
+    --warn: #e3b341;
+    --warn-bg: #352a10;
+    --chip: #2c313a;
+    --secondary: #2c313a;
+    --secondary-hover: #363c47;
+  }
+}
+
+* { box-sizing: border-box; }
+
 body {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  color: #333;
-  line-height: 1.6;
   margin: 0;
-  padding: 20px;
-  background-color: #f9f9f9;
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  color: var(--text);
+  background: var(--bg);
 }
 
-h1, h2, h3 {
-  color: #2c3e50;
-  margin-top: 0;
-}
+h1, h2, h3 { margin: 0; line-height: 1.25; }
 
-h1 {
-  font-size: 24px;
-  margin-bottom: 10px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
 
-.container {
-  max-width: 600px;
-  margin: 0 auto;
-  background: white;
-  padding: 30px;
-  border-radius: 8px;
-  box-shadow: 0 2px 10px rgba(0,0,0,0.05);
-}
-
-/* Form Elements */
-.form-group {
-  margin-bottom: 20px;
-}
-
-label {
-  display: block;
-  margin-bottom: 8px;
-  font-weight: 600;
-  color: #555;
-}
-
+/* Fields */
 input[type="text"],
 input[type="password"],
 select {
   width: 100%;
-  padding: 10px;
-  border: 1px solid #ddd;
-  border-radius: 4px;
-  font-size: 14px;
-  box-sizing: border-box; /* Important for padding */
+  padding: 8px 10px;
+  font: inherit;
+  color: var(--text);
+  background: var(--field);
+  border: 1px solid var(--border);
+  border-radius: 8px;
 }
-
-input[type="text"]:focus,
-input[type="password"]:focus,
-select:focus {
-  border-color: #3498db;
+input:focus, select:focus {
   outline: none;
-  box-shadow: 0 0 0 2px rgba(52, 152, 219, 0.2);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
+.field-label { display: block; font-weight: 600; margin-bottom: 6px; }
+.hint { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
+.hint.ok { color: var(--ok); }
+.hint.err { color: var(--err); }
+.hint.warn { color: var(--warn); }
 
-.help-text {
-  font-size: 12px;
-  color: #777;
-  margin-top: 5px;
-}
-
-/* Buttons — .button covers button-styled anchors (onboarding's CTA link) */
+/* Buttons — .button covers button-styled links */
 button, .button {
-  background-color: #3498db;
-  color: white;
-  border: none;
-  padding: 10px 20px;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 14px;
-  font-weight: 600;
-  transition: background-color 0.2s;
-}
-
-button:hover, .button:hover {
-  background-color: #2980b9;
-}
-
-/* Anchor reset for button-styled links; :hover included so the generic
-   a:hover underline rule (higher specificity) can't re-add an underline. */
-.button, .button:hover {
   display: inline-block;
-  color: white;
+  padding: 8px 14px;
+  font: inherit;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
   text-decoration: none;
 }
+button:hover, .button:hover { background: var(--accent-hover); text-decoration: none; }
+button:disabled { opacity: 0.6; cursor: default; }
+button.secondary, .button.secondary { color: var(--text); background: var(--secondary); }
+button.secondary:hover, .button.secondary:hover { background: var(--secondary-hover); }
 
-button.secondary {
-  background-color: #ecf0f1;
-  color: #333;
-}
-
-button.secondary:hover {
-  background-color: #bdc3c7;
-}
-
-/* Toggle rows */
-.toggle-row {
+/* Setting rows: text on the left, switch on the right */
+.row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   padding: 10px 0;
-  border-bottom: 1px solid #eee;
-  margin-bottom: 10px;
 }
-
-.toggle-text {
-  display: flex;
-  flex-direction: column;
-}
-
-.toggle-title {
-  font-weight: 600;
-  color: #2c3e50;
-  font-size: 14px;
-}
-
-.toggle-desc {
-  font-size: 12px;
-  color: #777;
-}
+.row + .row { border-top: 1px solid var(--border); }
+.row-text { display: flex; flex-direction: column; min-width: 0; }
+.row-title { font-weight: 600; }
+.row-desc { font-size: 12px; color: var(--muted); }
 
 /* Switch */
-.switch {
-  position: relative;
-  display: inline-block;
-  width: 40px;
-  height: 22px;
-  flex-shrink: 0;
-}
-
-.switch input {
-  opacity: 0;
-  width: 0;
-  height: 0;
-}
-
+.switch { position: relative; display: inline-block; width: 38px; height: 22px; flex-shrink: 0; }
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
 .slider {
-  position: absolute;
-  cursor: pointer;
-  inset: 0;
-  background-color: #ccc;
-  border-radius: 22px;
-  transition: background-color 0.2s;
+  position: absolute; inset: 0; cursor: pointer;
+  background: #b8bfca; border-radius: 22px; transition: background-color 0.15s;
 }
-
-.slider:before {
-  position: absolute;
-  content: "";
-  height: 16px;
-  width: 16px;
-  left: 3px;
-  bottom: 3px;
-  background-color: white;
-  border-radius: 50%;
-  transition: transform 0.2s;
+.slider::before {
+  content: ""; position: absolute; left: 3px; top: 3px; width: 16px; height: 16px;
+  background: #fff; border-radius: 50%; transition: transform 0.15s;
 }
+.switch input:checked + .slider { background: var(--accent); }
+.switch input:checked + .slider::before { transform: translateX(16px); }
+/* The checkbox is visually hidden, so keyboard focus shows on the slider. */
+.switch input:focus-visible + .slider { box-shadow: 0 0 0 3px var(--accent-soft); }
 
-.switch input:checked + .slider {
-  background-color: #3498db;
-}
-
-/* The checkbox itself is visually hidden, so give keyboard users a visible
-   focus ring on the slider — without it, tabbing through the popup is blind. */
-.switch input:focus-visible + .slider {
-  box-shadow: 0 0 0 3px rgba(52, 152, 219, 0.35);
-}
-
-.switch input:checked + .slider:before {
-  transform: translateX(18px);
-}
-
-/* Status Messages */
+/* Status messages */
 #status {
-  margin-top: 15px;
-  padding: 10px;
-  border-radius: 4px;
-  font-size: 14px;
-  display: none; /* Hidden by default */
+  display: none;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 13px;
 }
+#status.success, #status.error, #status.loading, #status.warn { display: block; }
+#status.success { color: var(--ok); background: var(--ok-bg); }
+#status.error { color: var(--err); background: var(--err-bg); }
+#status.warn { color: var(--warn); background: var(--warn-bg); }
+#status.loading { color: var(--muted); background: var(--secondary); }
 
-#status.success {
-  display: block;
-  background-color: #d4edda;
-  color: #155724;
-  border: 1px solid #c3e6cb;
-}
-
-#status.error {
-  display: block;
-  background-color: #f8d7da;
-  color: #721c24;
-  border: 1px solid #f5c6cb;
-}
-
-#status.loading {
-  display: block;
-  background-color: #e2e3e5;
-  color: #383d41;
-  border: 1px solid #d6d8db;
-}
-
-/* Links */
-a {
-  color: #3498db;
-  text-decoration: none;
-}
-
-a:hover {
-  text-decoration: underline;
-}
-
-/* Steps for Onboarding */
-.step {
-  margin-bottom: 30px;
-  padding-left: 20px;
-  border-left: 3px solid #eee;
-}
-
-.step.active {
-  border-left-color: #3498db;
-}
-
-.step h3 {
-  font-size: 18px;
-  margin-bottom: 10px;
-}
+[hidden] { display: none !important; }

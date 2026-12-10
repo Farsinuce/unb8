@@ -3,148 +3,201 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>unb8 Settings</title>
+  <title>unb8</title>
   <link rel="stylesheet" href="common.css">
   <style>
-    body { width: 350px; padding: 15px; }
-    .container { padding: 0; box-shadow: none; }
-    h1 { font-size: 18px; margin-bottom: 10px; }
-
-    /* Usage panel — top priority */
-    .usage-panel {
-      background: #f5f7fa; border: 1px solid #e3e8ef; border-radius: 8px;
-      padding: 10px 12px; margin-bottom: 12px; cursor: help;
+    body { width: 330px; }
+    .top {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 14px; background: var(--card); border-bottom: 1px solid var(--border);
     }
-    .usage-line { font-size: 13px; color: #333; }
-    .usage-line + .usage-line { margin-top: 4px; }
-    .usage-line .val { font-weight: 700; }
-    .usage-free .tag { color: #2e7d32; font-weight: 600; }
-    .usage-paid .tag { color: #b26a00; font-weight: 600; }
-    .usage-paid a { font-size: 12px; margin-left: 4px; }
-    .usage-empty { font-size: 12px; color: #888; }
-    .usage-caption { font-size: 11px; color: #888; margin-top: 6px; }
+    .brand { font-size: 16px; font-weight: 700; }
+    .content { padding: 10px 14px 14px; display: flex; flex-direction: column; gap: 8px; }
+    .content .row { padding: 8px 0; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 4px 12px; }
+    .card.pad { padding: 12px; }
 
-    /* Clean-this-page row */
-    .clean-row { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
-    #cleanPage { width: auto; margin: 0; padding: 7px 12px; font-size: 13px; }
+    .top-right { display: flex; align-items: center; gap: 10px; }
+    .site { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+    .elsewhere { font-size: 12px; color: var(--muted); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+    .site.on { color: var(--text); }
+    .site.on .dot { background: var(--ok); }
+
+    .clean { display: flex; align-items: center; gap: 8px; }
     .badge {
-      font-size: 9px; font-weight: 700; letter-spacing: 0.3px; color: #b26a00;
-      background: #fff3e0; border: 1px solid #ffe0b2; border-radius: 4px; padding: 1px 5px;
+      font-size: 10px; font-weight: 700; letter-spacing: 0.4px; color: var(--warn);
+      background: var(--warn-bg); border-radius: 4px; padding: 1px 6px;
     }
-
-    /* First-run consent panel for Clean this page */
-    .consent {
-      display: none; background: #fff8e1; border: 1px solid #ffe0b2; border-radius: 8px;
-      padding: 10px 12px; margin-bottom: 12px; font-size: 12px; color: #5f4b00; line-height: 1.5;
-    }
-    .consent.show { display: block; }
+    .consent { font-size: 12px; line-height: 1.5; background: var(--warn-bg); color: var(--text); border-radius: 10px; padding: 10px 12px; }
     .consent .actions { display: flex; gap: 8px; margin-top: 8px; }
-    .consent .actions button { width: auto; margin: 0; padding: 5px 12px; font-size: 12px; }
+    .consent button { padding: 5px 12px; font-size: 12px; }
 
-    hr.sep { border: none; border-top: 1px solid #eee; margin: 14px 0; }
-    .actions-row { display: flex; gap: 8px; }
-    .actions-row button { flex: 1; margin: 0; }
+    .setup strong { display: block; margin-bottom: 8px; }
+    .setup .field-label, .setup .spend { display: none; }
+
+    .topics { padding: 0 0 12px; display: flex; flex-direction: column; gap: 8px; }
+    /* Topic tags and the input share one field */
+    .tagbox {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 6px; cursor: text;
+      background: var(--field); border: 1px solid var(--border); border-radius: 8px;
+    }
+    .tagbox:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+    .tagbox input { flex: 1; width: auto; min-width: 110px; padding: 3px 4px; border: none; background: none; box-shadow: none; }
+    .tagbox input:focus { box-shadow: none; }
+    .chips { display: contents; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 2px; padding: 2px 4px 2px 10px;
+      background: var(--chip); border-radius: 999px; font-size: 13px;
+    }
+    .chip button {
+      padding: 0 6px; font-size: 15px; line-height: 1.2; font-weight: 400;
+      color: var(--muted); background: none; border-radius: 999px;
+    }
+    .chip button:hover { color: var(--text); background: var(--secondary-hover); }
+
+    #customModel { margin-top: 8px; }
+    .hint:empty { display: none; }
+    /* Label on the left, control on the right, one line */
+    .inline-field { display: flex; align-items: center; gap: 10px; }
+    .inline-field > :first-child { flex-shrink: 0; font-size: 13px; font-weight: 600; }
+    .inline-field > :last-child { flex: 1; min-width: 0; }
+    .inline-field select { padding: 6px 8px; }
+    .length { margin-top: 12px; }
+
+    /* Three-way switch for how much article text a headline is written from */
+    .segmented { display: flex; gap: 3px; padding: 3px; background: var(--secondary); border-radius: 8px; }
+    .segmented label { flex: 1; position: relative; }
+    .segmented input { position: absolute; opacity: 0; width: 0; height: 0; }
+    .segmented span {
+      display: block; padding: 5px 0; border-radius: 6px; cursor: pointer;
+      text-align: center; font-size: 12px; color: var(--muted);
+    }
+    .segmented input:checked + span { background: var(--card); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15); }
+    .segmented input:focus-visible + span { box-shadow: 0 0 0 3px var(--accent-soft); }
+    .usage { margin: 0; font-size: 12px; color: var(--muted); text-align: center; cursor: help; }
+
+    details.more { background: var(--card); border: 1px solid var(--border); border-radius: 10px; }
+    details.more summary { padding: 10px 12px; cursor: pointer; font-weight: 600; list-style: none; }
+    details.more summary::-webkit-details-marker { display: none; }
+    details.more summary::after { content: "▸"; float: right; color: var(--muted); }
+    details.more[open] summary::after { content: "▾"; }
+    .more-body { padding: 0 12px 12px; display: flex; flex-direction: column; gap: 10px; }
+    .more-body .row { padding: 0; }
+    .buttons { display: flex; gap: 8px; }
+    .buttons button { flex: 1; }
   </style>
 </head>
 <body>
-  <div class="container">
-    <h1>unb8 🎣</h1>
-
-    <div id="status"></div>
-
-    <!-- Usage (tokens, free vs paid) — highest priority, at the top. No cost figure:
-         estimating it proved unreliable, so the paid line links to the model's price
-         on OpenRouter and the tooltip gives the prompt/completion split instead. -->
-    <div class="usage-panel" id="usagePanel"
-         title="Total OpenRouter tokens used since install — across every teaser headline and article rewrite on all tabs, including automatic fallback retries when a free model is rate-limited. Free models cost nothing. For paid models, multiply the tokens by the model's price (pricing link); your exact spend is on openrouter.ai/activity.">
-      <div class="usage-line usage-free" id="usageFree" style="display:none;">
-        <span class="val" id="freeTokens">0</span> tokens <span class="tag">· free</span>
-      </div>
-      <div class="usage-line usage-paid" id="usagePaid" style="display:none;">
-        <span class="val" id="paidTokens">0</span> tokens <span class="tag">· paid</span>
-        <a id="pricingLink" href="https://openrouter.ai/models" target="_blank">pricing ↗</a>
-      </div>
-      <div class="usage-empty" id="usageEmpty">No AI usage yet.</div>
-      <div class="usage-caption">Since install · free models cost nothing</div>
+  <header class="top">
+    <span class="brand">🎣 unb8</span>
+    <div class="top-right">
+      <span class="site" id="siteLine" hidden><span class="dot"></span><span id="siteText"></span></span>
+      <label class="switch" title="Turn unb8 on or off">
+        <input type="checkbox" id="extensionEnabled" aria-label="unb8 on or off">
+        <span class="slider"></span>
+      </label>
     </div>
+  </header>
 
-    <!-- Clean this page (universal / experimental) -->
-    <div class="clean-row">
+  <div class="content">
+    <!-- On sites unb8 isn't built for: say where it works, and offer the experimental cleaner. -->
+    <div class="elsewhere" id="elsewhere" hidden>unb8 works on dr.dk, bt.dk and ekstrabladet.dk.</div>
+    <div class="clean" id="cleanRow" hidden>
       <button id="cleanPage" class="secondary">🎣 Clean this page</button>
-      <span class="badge">EXPERIMENTAL</span>
+      <span class="badge">BETA</span>
     </div>
-    <div class="consent" id="universalConsent">
-      <strong>Before cleaning any page</strong>
-      <div style="margin-top:6px;">
-        This sends the page's visible headline text — and, for same-site article links, a little of the
-        article behind each headline — to OpenRouter, a third-party AI. Don't use it on private, logged-in
-        or sensitive pages. It works best where headlines link to articles on the same site; elsewhere it
-        can only tone down the visible headline.
-      </div>
+    <div class="consent" id="universalConsent" hidden>
+      <strong>Before cleaning any page</strong><br>
+      This sends the page's headlines — and, for links to the same site, a little of each article —
+      to OpenRouter, a third-party AI. Don't use it on private, logged-in or sensitive pages.
       <div class="actions">
         <button id="consentAccept">Accept &amp; clean</button>
         <button id="consentCancel" class="secondary">Cancel</button>
       </div>
     </div>
 
-    <hr class="sep">
+    <div id="status" role="status"></div>
 
-    <div class="toggle-row">
-      <div class="toggle-text">
-        <span class="toggle-title" id="lblEnable">Enable unb8</span>
-        <span class="toggle-desc">Rewrite clickbait headlines on dr.dk (and on bt.dk and ekstrabladet.dk)</span>
+    <!-- Shown only while there is no key; the key field moves here from "More settings". -->
+    <section class="card pad setup" id="setup" hidden>
+      <strong>Paste your OpenRouter API key to start</strong>
+      <div id="setupKeySlot"></div>
+    </section>
+
+    <section class="card">
+      <div class="row">
+        <div class="row-text">
+          <span class="row-title" id="lblRewrite">Condense articles</span>
+          <span class="row-desc">Also rewrite article text without filler · more tokens</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="rewriteArticles" aria-labelledby="lblRewrite"><span class="slider"></span></label>
       </div>
-      <label class="switch">
-        <input type="checkbox" id="extensionEnabled" aria-labelledby="lblEnable">
-        <span class="slider"></span>
-      </label>
-    </div>
-
-    <div class="toggle-row">
-      <div class="toggle-text">
-        <span class="toggle-title" id="lblRewrite">Unbait article pages</span>
-        <span class="toggle-desc">Also rewrite full article text (and dr.dk's inline "Kort nyt" bodies), removing filler — uses more tokens</span>
+      <div class="row">
+        <div class="row-text">
+          <span class="row-title" id="lblHide">Hide topics</span>
+          <span class="row-desc">Remove stories about subjects you skip</span>
+        </div>
+        <label class="switch"><input type="checkbox" id="hideTopicsEnabled" aria-labelledby="lblHide"><span class="slider"></span></label>
       </div>
-      <label class="switch">
-        <input type="checkbox" id="rewriteArticles" aria-labelledby="lblRewrite">
-        <span class="slider"></span>
-      </label>
-    </div>
-
-    <div class="toggle-row">
-      <div class="toggle-text">
-        <span class="toggle-title" id="lblLazy">Prioritize visible headlines</span>
-        <span class="toggle-desc">Rewrite headlines as you scroll to them, not the whole page at once — saves tokens on articles you never reach. Off = process everything on load (the old method).</span>
+      <div class="topics" id="topicsEditor" hidden>
+        <div class="tagbox" id="tagbox">
+          <span class="chips" id="topicChips"></span>
+          <input type="text" id="topicInput" maxlength="60" placeholder="Add a topic, e.g. sport" aria-label="Add a topic to hide">
+        </div>
+        <div class="inline-field">
+          <label for="decisionModel" title="The model that decides whether a story is about one of your topics">Decided by</label>
+          <select id="decisionModel"></select>
+        </div>
+        <input type="text" id="decisionCustom" hidden spellcheck="false" autocomplete="off"
+               placeholder="Paste an OpenRouter model id or link" aria-label="Custom decision model id">
+        <p class="hint" id="decisionInfo"></p>
       </div>
-      <label class="switch">
-        <input type="checkbox" id="lazyLoad" aria-labelledby="lblLazy">
-        <span class="slider"></span>
-      </label>
-    </div>
+    </section>
 
-    <div class="form-group">
-      <label for="model">AI Model:</label>
-      <!-- Options are populated by models.js (shared with onboarding.html). -->
+    <section>
+      <label for="model" class="field-label">AI model</label>
       <select id="model"></select>
-      <p class="help-text">Saved instantly. If the chosen model fails (rate limit, downtime), unb8 automatically falls back to the free models.</p>
-    </div>
+      <input type="text" id="customModel" hidden spellcheck="false" autocomplete="off"
+             placeholder="Paste an OpenRouter model id or link" aria-label="Custom OpenRouter model id">
+      <p class="hint" id="modelInfo"></p>
+      <div class="inline-field length">
+        <span id="lblLength" title="How much of each article a headline is written from">Article text</span>
+        <div class="segmented" role="radiogroup" aria-labelledby="lblLength">
+          <label><input type="radio" name="articleChars" value="2000"><span>2,000</span></label>
+          <label><input type="radio" name="articleChars" value="5000"><span>5,000</span></label>
+          <label><input type="radio" name="articleChars" value="0"><span>Full</span></label>
+        </div>
+      </div>
+      <p class="hint" id="lengthInfo"></p>
+    </section>
 
-    <div class="actions-row">
-      <button id="test" class="secondary">Test Connection</button>
-      <button id="clearCache" class="secondary">Clear Cache</button>
-    </div>
+    <p class="usage" id="usage"></p>
 
-    <hr class="sep">
+    <details class="more" id="more">
+      <summary>More settings</summary>
+      <div class="more-body">
+        <div class="row">
+          <div class="row-text">
+            <span class="row-title" id="lblLazy">Load as you scroll</span>
+            <span class="row-desc">Only rewrite headlines you scroll near — saves tokens</span>
+          </div>
+          <label class="switch"><input type="checkbox" id="lazyLoad" aria-labelledby="lblLazy"><span class="slider"></span></label>
+        </div>
 
-    <div class="form-group" style="margin-bottom: 10px;">
-      <label for="apiKey">OpenRouter API Key:</label>
-      <input type="password" id="apiKey" placeholder="sk-or-...">
-      <p class="help-text">Saved automatically. Need a key? <a href="https://openrouter.ai/workspaces/default/keys" target="_blank">Create one at OpenRouter ↗</a></p>
-    </div>
+        <div id="keyField">
+          <label for="apiKey" class="field-label">OpenRouter API key</label>
+          <input type="password" id="apiKey" placeholder="sk-or-…" autocomplete="off" spellcheck="false">
+          <p class="hint"><a href="https://openrouter.ai/workspaces/default/keys" target="_blank">Get a key ↗</a><span class="spend"> · <a href="https://openrouter.ai/activity" target="_blank">Spend ↗</a></span></p>
+        </div>
 
-    <div style="text-align: center; font-size: 12px;">
-      <a href="onboarding.html" target="_blank">Open Setup Guide</a>
-    </div>
+        <div class="buttons">
+          <button id="test" class="secondary">Test connection</button>
+          <button id="clearCache" class="secondary">Clear cache</button>
+        </div>
+        <p class="hint"><a href="onboarding.html" target="_blank">Setup guide</a></p>
+      </div>
+    </details>
   </div>
   <script src="models.js"></script>
   <script src="popup.js"></script>

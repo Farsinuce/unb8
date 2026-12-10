@@ -4,10 +4,12 @@
 
 ## Features
 *   **AI-Powered:** Reads the article content in the background and generates a non-clickbait title.
-*   **Free by default:** Uses free OpenRouter models (Gemma 4, Nemotron 3 and others, discovered daily) with automatic fallback — if one model is rate-limited or down, the next one is tried.
+*   **Pick your model:** Gemini 3.5 Flash Lite by default (fractions of a cent per headline), a short list of alternatives, free models (Muse Ember, Nemotron), or paste any OpenRouter model id. If the chosen model fails — rate limit, downtime, no credits — free models take over automatically.
 *   **Token-saving by default:** Headlines are rewritten as you scroll to them, not the whole page at once (toggle off to process everything on load).
 *   **Local Caching:** Remembers your generated titles for up to 2 days, and re-checks the article behind them (no AI call) so a developing story gets a fresh headline when it is updated.
 *   **Your data:** You bring your own API key. The site data goes directly from your browser to the AI provider (OpenRouter).
+*   **Hide topics:** Name subjects you skip ("sport", "kendte"…) and matching stories disappear from the page. A decision model (your AI model, or a small fast one you pick) judges each story first, so hidden stories never cost a headline.
+*   **You set the token budget:** headlines are written from the first 2,000 or 5,000 characters of an article, or the whole thing.
 *   **Toggle per headline:** Click the 🎣 icon to switch between the original clickbait and the factual headline (or the original/rewritten article).
 *   **Clean this page (experimental):** De-clickbaits headlines on any site — works *sometimes*.
 
@@ -39,11 +41,10 @@ Want to build or sign it yourself, or load it temporarily for development? See *
 ## Setup
 
 1.  After installation, a **Welcome Page** will open automatically.
-2.  Follow the instructions to get a free API Key from **OpenRouter** (the default "Auto" model setting only uses free models, so no credits are needed).
-3.  Paste your key and click **Save & Test**.
-4.  Visit **dr.dk** and enjoy a cleaner news feed!
+2.  Create an API key at **OpenRouter** and paste it on the Welcome Page — it is saved and checked right away.
+3.  Visit **dr.dk** and enjoy a cleaner news feed!
 
-> **Tip:** the free models work, but they are rate-limited and slower. For a noticeably better and faster experience, pick a paid model (needs a little OpenRouter credit): **Gemini 3.1 Flash Lite** is the cheap option, while **Gemini Flash latest** is the newest but pricier.
+> **Models:** the default, **Gemini 3.5 Flash Lite**, needs a little OpenRouter credit. On an account without credits unb8 uses free models instead (slower, with daily limits). Change the model — or paste any OpenRouter model id — from the 🎣 toolbar button.
 
 ## Legal
 
@@ -64,5 +65,6 @@ unb8 reads only pages already served to your browser — it never bypasses paywa
 *   `content.js`: Injected script — finds teaser headlines (and article pages) and updates the DOM.
 *   `parser.js`: Shared HTML→text extraction — used inline on Firefox, via the offscreen document on Chrome, and by `content.js` (article edit stamps).
 *   `offscreen.html` / `offscreen.js`: Chrome-only hidden document for HTML parsing (its service worker has no DOMParser); Firefox parses inline in its background event page.
-*   `popup.html` / `popup.js`: Settings UI (enable/disable, article-rewrite, and lazy-load toggles; free/paid token meter).
-*   `onboarding.html` / `onboarding.js`: First-run setup guide.
+*   `popup.html` / `popup.js`: Settings UI (on/off, condense articles, hide topics, model picker with custom ids and prices, token meter; lazy loading, key and tools under "More settings").
+*   `models.js`: The popup's curated model list and default.
+*   `onboarding.html` / `onboarding.js`: First-run setup page.
